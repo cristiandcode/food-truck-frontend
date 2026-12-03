@@ -1,7 +1,12 @@
 
+const mongoose = require("mongoose");
 const Purchase = require("../models/Purchase");
+const Inventory = require("../models/Inventory");
 
-const roundMoney = (value) => Math.round((value + Number.EPSILON) * 100) / 100;
+const INVENTORY_KEY = "main";
+
+const roundMoney = (value) =>
+  Math.round((value + Number.EPSILON) * 100) / 100;
 
 const roundCost = (value) => Number(value.toFixed(8));
 
@@ -14,6 +19,8 @@ const UNIT_CONVERSIONS = {
 };
 
 const createPurchase = async (req, res) => {
+  const session = await mongoose.startSession();
+
   try {
     const {
       clientPurchaseId,
@@ -37,19 +44,6 @@ const createPurchase = async (req, res) => {
     if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({
         message: "La compra debe contener al menos un producto.",
-      });
-    }
-
-    // Idempotencia: no crear nuevamente una compra ya recibida.
-    const existingPurchase = await Purchase.findOne({
-      clientPurchaseId: clientPurchaseId.trim(),
-    });
-
-    if (existingPurchase) {
-      return res.status(200).json({
-        message: "La compra ya estaba registrada.",
-        duplicate: true,
-        purchase: existingPurchase,
       });
     }
 
@@ -96,7 +90,11 @@ const createPurchase = async (req, res) => {
         vatRate,
       ];
 
-      if (numericValues.some((value) => !Number.isFinite(Number(value)))) {
+      if (
+        numericValues.some(
+          (value) => !Number.isFinite(Number(value))
+        )
+      ) {
         return res.status(400).json({
           message: `Hay valores numéricos no válidos en ${ingredientName}.`,
         });
@@ -136,14 +134,14 @@ const createPurchase = async (req, res) => {
         });
       }
 
-      // El precio de cada envase se recibe con IVA incluido.
       const totalGross = roundMoney(count * price);
+
       const totalVat = roundMoney(
         totalGross * (vat / (100 + vat))
       );
+
       const totalNet = roundMoney(totalGross - totalVat);
 
-      // Si el IVA no es deducible, forma parte del coste real.
       const effectiveCost = vatDeductible
         ? totalNet
         : totalGross;
@@ -154,7 +152,10 @@ const createPurchase = async (req, res) => {
         conversion.factor *
         (yieldValue / 100);
 
-      if (!Number.isFinite(usableBaseQuantity) || usableBaseQuantity <= 0) {
+      if (
+        !Number.isFinite(usableBaseQuantity) ||
+        usableBaseQuantity <= 0
+      ) {
         return res.status(400).json({
           message: `No se pudo calcular la cantidad aprovechable de ${ingredientName}.`,
         });
@@ -185,37 +186,154 @@ const createPurchase = async (req, res) => {
     }
 
     const totalGross = roundMoney(
-      calculatedItems.reduce((sum, item) => sum + item.totalGross, 0)
+      calculatedItems.reduce(
+        (sum, item) => sum + item.totalGross,
+        0
+      )
     );
 
     const totalVat = roundMoney(
-      calculatedItems.reduce((sum, item) => sum + item.totalVat, 0)
+      calculatedItems.reduce(
+        (sum, item) => sum + item.totalVat,
+        0
+      )
     );
 
     const totalNet = roundMoney(
-      calculatedItems.reduce((sum, item) => sum + item.totalNet, 0)
+      calculatedItems.reduce(
+        (sum, item) => sum + item.totalNet,
+        0
+      )
     );
 
-    const purchase = await Purchase.create({
-      clientPurchaseId: clientPurchaseId.trim(),
-      date: purchaseDate,
-      supplier: String(supplier || "").trim(),
-      invoiceNumber: String(invoiceNumber || "").trim(),
-      notes: String(notes || "").trim(),
-      items: calculatedItems,
-      totalGross,
-      totalVat,
-      totalNet,
-      deviceId: deviceId ? String(deviceId) : null,
+    let result;
+
+    await session.withTransaction(async () => {
+      // Idempotencia: comprobar dentro de la transacción.
+      const existingPurchase = await Purchase.findOne({
+        clientPurchaseId: clientPurchaseId.trim(),
+      }).session(session);
+
+      if (existingPurchase) {
+        result = {
+          duplicate: true,
+          purchase: existingPurchase,
+        };
+
+        return;
+      }
+
+      // Comprobar que el inventario compartido existe
+      // y está inicializado.
+      const inventory = await Inventory.findOne({
+        inventoryKey: INVENTORY_KEY,
+        initialized: true,
+      }).session(session);
+
+      if (!inventory) {
+        const error = new Error(
+          "El inventario compartido todavía no está inicializado."
+        );
+        error.status = 409;
+        throw error;
+      }
+
+      // Comprobar que todos los ingredientes existen.
+      for (const item of calculatedItems) {
+        const ingredient = inventory.ingredients.find(
+          (entry) => entry.id === item.ingredientId
+        );
+
+        if (!ingredient) {
+          const error = new Error(
+            `El ingrediente "${item.ingredientName}" no existe en el inventario compartido.`
+          );
+          error.status = 400;
+          throw error;
+        }
+      }
+
+      // Crear la compra dentro de la misma transacción.
+      const [purchase] = await Purchase.create(
+        [
+          {
+            clientPurchaseId: clientPurchaseId.trim(),
+            date: purchaseDate,
+            supplier: String(supplier || "").trim(),
+            invoiceNumber: String(invoiceNumber || "").trim(),
+            notes: String(notes || "").trim(),
+            items: calculatedItems,
+            totalGross,
+            totalVat,
+            totalNet,
+            deviceId: deviceId ? String(deviceId) : null,
+          },
+        ],
+        { session }
+      );
+
+      let inventoryChanged = false;
+
+      // Actualizar los costes de los ingredientes.
+      for (const item of calculatedItems) {
+        const ingredient = inventory.ingredients.find(
+          (entry) => entry.id === item.ingredientId
+        );
+
+        const previousCostDate = ingredient.costUpdatedAt
+          ? new Date(ingredient.costUpdatedAt)
+          : null;
+
+        // Una factura antigua nunca debe sustituir
+        // el coste de una compra más reciente.
+        const isNewerOrEqual =
+          !previousCostDate ||
+          purchaseDate.getTime() >= previousCostDate.getTime();
+
+        if (!isNewerOrEqual) {
+          continue;
+        }
+
+        ingredient.supplier = String(supplier || "").trim();
+        ingredient.purchasePrice = item.packagePrice;
+        ingredient.purchaseVatRate = item.vatRate;
+        ingredient.purchaseVatDeductible = item.vatDeductible;
+        ingredient.purchaseQuantity = item.packageContent;
+        ingredient.purchaseUnit = item.purchaseUnit;
+        ingredient.baseUnit = item.baseUnit;
+        ingredient.yieldPercentage = item.yieldPercentage;
+        ingredient.costPerBaseUnit = item.costPerBaseUnit;
+        ingredient.costUpdatedAt = purchaseDate;
+
+        inventoryChanged = true;
+      }
+
+      // Guardar una única revisión nueva si hubo cambios.
+      if (inventoryChanged) {
+        inventory.revision += 1;
+        inventory.markModified("ingredients");
+
+        await inventory.save({ session });
+      }
+
+      result = {
+        duplicate: false,
+        purchase,
+        inventoryUpdated: inventoryChanged,
+      };
     });
 
-    return res.status(201).json({
-      message: "Compra registrada correctamente.",
-      duplicate: false,
-      purchase,
+    return res.status(result.duplicate ? 200 : 201).json({
+      message: result.duplicate
+        ? "La compra ya estaba registrada."
+        : "Compra registrada y costes de inventario actualizados correctamente.",
+      duplicate: result.duplicate,
+      inventoryUpdated: result.inventoryUpdated || false,
+      purchase: result.purchase,
     });
   } catch (error) {
-    // Protección adicional frente a dos peticiones simultáneas.
+    // Si dos peticiones intentan registrar la misma compra,
+    // recuperar el documento que ya se haya guardado.
     if (error.code === 11000) {
       try {
         const existingPurchase = await Purchase.findOne({
@@ -226,12 +344,22 @@ const createPurchase = async (req, res) => {
           return res.status(200).json({
             message: "La compra ya estaba registrada.",
             duplicate: true,
+            inventoryUpdated: false,
             purchase: existingPurchase,
           });
         }
       } catch (lookupError) {
-        console.error("Error buscando compra duplicada:", lookupError);
+        console.error(
+          "Error buscando compra duplicada:",
+          lookupError
+        );
       }
+    }
+
+    if (error.status) {
+      return res.status(error.status).json({
+        message: error.message,
+      });
     }
 
     console.error("Error al registrar compra:", error);
@@ -239,6 +367,8 @@ const createPurchase = async (req, res) => {
     return res.status(500).json({
       message: "Error interno al registrar la compra.",
     });
+  } finally {
+    await session.endSession();
   }
 };
 

@@ -4,24 +4,134 @@ import { authenticatedFetch } from './authService'
 const API_URL =
   import.meta.env.VITE_API_URL || 'http://localhost:5000'
 
-// Registrar una compra en MongoDB.
-export async function createRemotePurchase(purchase) {
-  const response = await authenticatedFetch(
-    `${API_URL}/api/purchases`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(purchase),
-    }
-  )
+const PURCHASES_STORAGE_KEY = 'lubinin_purchases'
+const SYNC_IN_PROGRESS_KEY = 'lubinin_purchases_sync'
 
-  const data = await response.json()
+// Evita dos sincronizaciones simultáneas en la misma pestaña.
+let syncInProgress = false
+
+function isBrowser() {
+  return typeof window !== 'undefined' &&
+    typeof window.localStorage !== 'undefined'
+}
+
+function readLocalPurchases() {
+  if (!isBrowser()) return []
+
+  try {
+    const saved = localStorage.getItem(PURCHASES_STORAGE_KEY)
+    const parsed = saved ? JSON.parse(saved) : []
+
+    return Array.isArray(parsed) ? parsed : []
+  } catch (error) {
+    console.error('Error leyendo las compras locales:', error)
+    return []
+  }
+}
+
+function saveLocalPurchases(purchases) {
+  if (!isBrowser()) {
+    throw new Error('No se puede guardar la compra en este dispositivo.')
+  }
+
+  localStorage.setItem(
+    PURCHASES_STORAGE_KEY,
+    JSON.stringify(purchases)
+  )
+}
+
+function calculateLocalTotals(purchase) {
+  const items = (purchase.items || []).map((item) => {
+    const packagesCount = Number(item.packagesCount) || 0
+    const packagePrice = Number(item.packagePrice) || 0
+    const vatRate = Number(item.vatRate) || 0
+
+    const totalGross = packagesCount * packagePrice
+    const totalVat =
+      vatRate > 0
+        ? totalGross * vatRate / (100 + vatRate)
+        : 0
+
+    const totalNet = totalGross - totalVat
+    const effectiveCost = item.vatDeductible
+      ? totalNet
+      : totalGross
+
+    const conversionFactor =
+      item.purchaseUnit === 'kg' || item.purchaseUnit === 'l'
+        ? 1000
+        : 1
+
+    const usableBaseQuantity =
+      packagesCount *
+      (Number(item.packageContent) || 0) *
+      conversionFactor *
+      ((Number(item.yieldPercentage) || 0) / 100)
+
+    const costPerBaseUnit =
+      usableBaseQuantity > 0
+        ? effectiveCost / usableBaseQuantity
+        : 0
+
+    return {
+      ...item,
+      totalGross: roundMoney(totalGross),
+      totalVat: roundMoney(totalVat),
+      totalNet: roundMoney(totalNet),
+      effectiveCost: roundMoney(effectiveCost),
+      usableBaseQuantity,
+      costPerBaseUnit: Number(costPerBaseUnit.toFixed(8)),
+    }
+  })
+
+  return {
+    items,
+    totalGross: roundMoney(
+      items.reduce((sum, item) => sum + item.totalGross, 0)
+    ),
+    totalVat: roundMoney(
+      items.reduce((sum, item) => sum + item.totalVat, 0)
+    ),
+    totalNet: roundMoney(
+      items.reduce((sum, item) => sum + item.totalNet, 0)
+    ),
+    effectiveCost: roundMoney(
+      items.reduce((sum, item) => sum + item.effectiveCost, 0)
+    ),
+  }
+}
+
+function roundMoney(value) {
+  return Number(value.toFixed(2))
+}
+
+// Convertir la respuesta del servidor a JSON de forma segura.
+async function readJsonResponse(response, operation) {
+  const contentType = response.headers.get('content-type') || ''
+  const responseText = await response.text()
+
+  let data
+
+  if (contentType.includes('application/json')) {
+    try {
+      data = JSON.parse(responseText)
+    } catch {
+      throw new Error(
+        `El servidor devolvió una respuesta JSON inválida al ${operation}.`
+      )
+    }
+  } else {
+    throw new Error(
+      `El servidor no devolvió JSON al ${operation}. ` +
+      `Estado HTTP: ${response.status}. ` +
+      `URL: ${response.url}. ` +
+      'Comprueba que la dirección de la API y la ruta del backend sean correctas.'
+    )
+  }
 
   if (!response.ok) {
     const error = new Error(
-      data.message || 'No se pudo registrar la compra.'
+      data.message || `No se pudo completar la operación: ${operation}.`
     )
 
     error.status = response.status
@@ -31,21 +141,249 @@ export async function createRemotePurchase(purchase) {
   return data
 }
 
-// Consultar el historial de compras.
-export async function getRemotePurchases() {
+// Envía una compra a MongoDB.
+async function sendPurchaseToServer(purchase) {
   const response = await authenticatedFetch(
-    `${API_URL}/api/purchases`
+    `${API_URL}/api/purchases`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        clientPurchaseId: purchase.clientPurchaseId,
+        date: purchase.date,
+        supplier: purchase.supplier,
+        invoiceNumber: purchase.invoiceNumber,
+        notes: purchase.notes,
+        deviceId: purchase.deviceId,
+        items: purchase.items,
+      }),
+    }
   )
 
-  const data = await response.json()
+  return await readJsonResponse(
+    response,
+    'sincronizar la compra'
+  )
+}
 
-  if (!response.ok) {
-    throw new Error(
-      data.message || 'No se pudo consultar el historial de compras.'
-    )
+// Registra localmente una compra antes de intentar sincronizarla.
+export async function createRemotePurchase(purchase) {
+  if (!purchase?.clientPurchaseId) {
+    throw new Error('La compra no tiene un identificador válido.')
   }
 
-  return Array.isArray(data.purchases)
-    ? data.purchases
-    : []
+  const localPurchases = readLocalPurchases()
+
+  const existing = localPurchases.find(
+    (item) =>
+      item.clientPurchaseId === purchase.clientPurchaseId
+  )
+
+  // Evita guardar dos veces la misma compra en el dispositivo.
+  if (existing) {
+    return existing
+  }
+
+  const totals = calculateLocalTotals(purchase)
+
+  const localPurchase = {
+    ...purchase,
+    ...totals,
+    _id: purchase.clientPurchaseId,
+    localSyncStatus: 'pending',
+    localCreatedAt: new Date().toISOString(),
+  }
+
+  // Primero se guarda en el dispositivo.
+  saveLocalPurchases([
+    localPurchase,
+    ...localPurchases,
+  ])
+
+  // Después se intenta sincronizar.
+  await syncPendingPurchases()
+
+  const updatedPurchases = readLocalPurchases()
+
+  return (
+    updatedPurchases.find(
+      (item) =>
+        item.clientPurchaseId === purchase.clientPurchaseId
+    ) || localPurchase
+  )
+}
+
+// Sincroniza las compras pendientes con MongoDB.
+export async function syncPendingPurchases() {
+  if (!isBrowser() || syncInProgress) {
+    return {
+      synced: 0,
+      pending: readLocalPurchases().filter(
+        (item) => item.localSyncStatus !== 'synced'
+      ).length,
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return {
+      synced: 0,
+      pending: readLocalPurchases().filter(
+        (item) => item.localSyncStatus !== 'synced'
+      ).length,
+    }
+  }
+
+  syncInProgress = true
+
+  let synced = 0
+
+  try {
+    let purchases = readLocalPurchases()
+
+    const pendingPurchases = purchases.filter(
+      (item) => item.localSyncStatus !== 'synced'
+    )
+
+    for (const purchase of pendingPurchases) {
+      try {
+        const responseData = await sendPurchaseToServer(purchase)
+
+        const serverPurchase =
+          responseData.purchase || responseData
+
+        purchases = readLocalPurchases().map((item) => {
+          if (
+            item.clientPurchaseId !== purchase.clientPurchaseId
+          ) {
+            return item
+          }
+
+          return {
+            ...item,
+            ...(serverPurchase || {}),
+            _id:
+              serverPurchase?._id ||
+              item._id ||
+              item.clientPurchaseId,
+            clientPurchaseId: item.clientPurchaseId,
+            localSyncStatus: 'synced',
+            syncedAt: new Date().toISOString(),
+          }
+        })
+
+        saveLocalPurchases(purchases)
+        synced += 1
+      } catch (error) {
+        // La compra permanece guardada y pendiente.
+        console.warn(
+          'La compra queda pendiente de sincronización:',
+          purchase.clientPurchaseId,
+          error.message
+        )
+
+        // Si hay un error de autenticación o de servidor,
+        // detenemos el intento para no repetir errores innecesarios.
+        if (
+          error.status === 401 ||
+          error.status === 403
+        ) {
+          break
+        }
+
+        if (error.status && error.status >= 400 && error.status < 500) {
+          break
+        }
+      }
+    }
+  } finally {
+    syncInProgress = false
+  }
+
+  const pending = readLocalPurchases().filter(
+    (item) => item.localSyncStatus !== 'synced'
+  ).length
+
+  return {
+    synced,
+    pending,
+  }
+}
+
+// Consulta MongoDB y combina el resultado con el historial local.
+export async function getRemotePurchases() {
+  const localPurchases = readLocalPurchases()
+
+  try {
+    const response = await authenticatedFetch(
+      `${API_URL}/api/purchases`
+    )
+
+    const data = await readJsonResponse(
+      response,
+      'consultar el historial de compras'
+    )
+
+    const remotePurchases = Array.isArray(data.purchases)
+      ? data.purchases
+      : []
+
+    const remoteByClientId = new Map(
+      remotePurchases
+        .filter((item) => item.clientPurchaseId)
+        .map((item) => [item.clientPurchaseId, item])
+    )
+
+    // Si MongoDB ya tiene una compra, la marcamos como sincronizada.
+    const updatedLocal = localPurchases.map((local) => {
+      const remote = remoteByClientId.get(
+        local.clientPurchaseId
+      )
+
+      if (!remote) return local
+
+      remoteByClientId.delete(local.clientPurchaseId)
+
+      return {
+        ...local,
+        ...remote,
+        clientPurchaseId: local.clientPurchaseId,
+        localSyncStatus: 'synced',
+        syncedAt: local.syncedAt || new Date().toISOString(),
+      }
+    })
+
+    // Conservamos también las compras que todavía no llegaron al servidor.
+    const merged = [
+      ...updatedLocal,
+      ...Array.from(remoteByClientId.values()).map((item) => ({
+        ...item,
+        localSyncStatus: 'synced',
+      })),
+    ]
+
+    saveLocalPurchases(merged)
+
+    return merged.sort(
+      (a, b) =>
+        new Date(b.date || b.localCreatedAt).getTime() -
+        new Date(a.date || a.localCreatedAt).getTime()
+    )
+  } catch (error) {
+    console.warn(
+      'No se pudo consultar MongoDB. Se muestra el historial local:',
+      error.message
+    )
+
+    return localPurchases.sort(
+      (a, b) =>
+        new Date(b.date || b.localCreatedAt).getTime() -
+        new Date(a.date || a.localCreatedAt).getTime()
+    )
+  }
+}
+
+export function getLocalPurchases() {
+  return readLocalPurchases()
 }

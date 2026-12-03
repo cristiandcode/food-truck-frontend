@@ -1,8 +1,10 @@
 
 import { useEffect, useMemo, useState } from 'react'
+
 import {
   createRemotePurchase,
   getRemotePurchases,
+  syncPendingPurchases,
 } from '../services/purchaseService'
 
 const UNIT_OPTIONS = [
@@ -70,6 +72,7 @@ function calculateItem(item) {
   const yieldPercentage = Number(item.yieldPercentage) || 0
 
   const gross = packagesCount * packagePrice
+
   const vat = vatRate > 0
     ? gross * vatRate / (100 + vatRate)
     : 0
@@ -109,6 +112,13 @@ function formatDate(value) {
   return date.toLocaleDateString('es-ES')
 }
 
+function isPurchaseSynced(purchase) {
+  return (
+    purchase.localSyncStatus === 'synced' ||
+    Boolean(purchase._id && purchase._id !== purchase.clientPurchaseId)
+  )
+}
+
 export default function Purchases({
   ingredients = [],
   onPurchaseCreated,
@@ -121,6 +131,10 @@ export default function Purchases({
   const [items, setItems] = useState([createEmptyItem()])
   const [loading, setLoading] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(true)
+  const [syncing, setSyncing] = useState(false)
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  )
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [expandedPurchase, setExpandedPurchase] = useState(null)
@@ -151,6 +165,11 @@ export default function Purchases({
     )
   }, [items])
 
+  const pendingCount = useMemo(
+    () => purchases.filter((purchase) => !isPurchaseSynced(purchase)).length,
+    [purchases]
+  )
+
   async function loadPurchases() {
     setLoadingHistory(true)
 
@@ -166,8 +185,62 @@ export default function Purchases({
     }
   }
 
+  async function handleSync() {
+    if (!isOnline || syncing) return
+
+    setSyncing(true)
+    setError('')
+
+    try {
+      const result = await syncPendingPurchases()
+
+      await loadPurchases()
+
+      if (result.pending === 0) {
+        setNotice('Todas las compras están sincronizadas.')
+      } else if (result.synced > 0) {
+        setNotice(
+          `Se sincronizaron ${result.synced} compra(s). Quedan ${result.pending} pendiente(s).`
+        )
+      } else {
+        setNotice(
+          `Hay ${result.pending} compra(s) pendiente(s) de sincronización.`
+        )
+      }
+    } catch (err) {
+      setError(
+        err.message || 'No se pudieron sincronizar las compras.'
+      )
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   useEffect(() => {
     loadPurchases()
+
+    const handleOnline = async () => {
+      setIsOnline(true)
+
+      try {
+        await syncPendingPurchases()
+        await loadPurchases()
+      } catch (err) {
+        console.warn('No se pudieron sincronizar las compras:', err)
+      }
+    }
+
+    const handleOffline = () => {
+      setIsOnline(false)
+    }
+
+    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleOffline)
+
+    return () => {
+      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleOffline)
+    }
   }, [])
 
   function updateItem(itemId, field, value) {
@@ -201,6 +274,7 @@ export default function Purchases({
 
     for (let index = 0; index < items.length; index += 1) {
       const item = items[index]
+
       const ingredient = activeIngredients.find(
         (entry) => String(entry.id) === String(item.ingredientId)
       )
@@ -298,9 +372,15 @@ export default function Purchases({
     setLoading(true)
 
     try {
-      await createRemotePurchase(payload)
+      const savedPurchase = await createRemotePurchase(payload)
 
-      setNotice('La compra se registró correctamente.')
+      const synced = isPurchaseSynced(savedPurchase)
+
+      setNotice(
+        synced
+          ? 'La compra se guardó y sincronizó correctamente.'
+          : 'La compra se guardó en este dispositivo. Quedó pendiente de sincronización.'
+      )
 
       setDate(getToday())
       setSupplier('')
@@ -315,7 +395,7 @@ export default function Purchases({
       }
     } catch (err) {
       setError(
-        err.message || 'No se pudo registrar la compra.'
+        err.message || 'No se pudo guardar la compra en este dispositivo.'
       )
     } finally {
       setLoading(false)
@@ -332,6 +412,34 @@ export default function Purchases({
           Registrá las facturas de tus proveedores y calculá el coste
           real de cada ingrediente.
         </p>
+      </div>
+
+      <div className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3 ${
+        isOnline
+          ? 'border-green-200 bg-green-50'
+          : 'border-amber-200 bg-amber-50'
+      }`}>
+        <div>
+          <p className={`text-sm font-semibold ${
+            isOnline ? 'text-green-800' : 'text-amber-800'
+          }`}>
+            {isOnline ? 'Con conexión a Internet' : 'Modo sin conexión'}
+          </p>
+          <p className="text-xs text-gray-600">
+            {pendingCount > 0
+              ? `${pendingCount} compra(s) pendiente(s) de sincronización`
+              : 'No hay compras pendientes'}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleSync}
+          disabled={!isOnline || syncing || pendingCount === 0}
+          className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {syncing ? 'Sincronizando...' : 'Sincronizar pendientes'}
+        </button>
       </div>
 
       {error && (
@@ -356,6 +464,7 @@ export default function Purchases({
           </h3>
           <p className="text-sm text-gray-500">
             Una compra puede incluir varios ingredientes de la misma factura.
+            También podés registrarla sin Internet.
           </p>
         </div>
 
@@ -500,7 +609,7 @@ export default function Purchases({
                       onChange={(event) =>
                         updateItem(item.id, 'packageContent', event.target.value)
                       }
-                      placeholder="Ej. 1 para 1 kg"
+                      placeholder="Ej. 30 para 30 unidades"
                       className="w-full rounded-lg border border-gray-300 bg-white p-2.5"
                       required
                     />
@@ -696,7 +805,11 @@ export default function Purchases({
           disabled={loading || activeIngredients.length === 0}
           className="w-full rounded-lg bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          {loading ? 'Guardando compra...' : 'Registrar compra'}
+          {loading
+            ? 'Guardando compra...'
+            : isOnline
+              ? 'Registrar compra'
+              : 'Guardar compra sin conexión'}
         </button>
       </form>
 
@@ -727,22 +840,24 @@ export default function Purchases({
         ) : (
           <div className="space-y-3">
             {purchases.map((purchase) => {
+              const purchaseKey =
+                purchase.clientPurchaseId || purchase._id
+
               const isExpanded =
-                expandedPurchase === purchase._id ||
-                expandedPurchase === purchase.clientPurchaseId
+                expandedPurchase === purchaseKey
+
+              const synced = isPurchaseSynced(purchase)
 
               return (
                 <div
-                  key={purchase._id || purchase.clientPurchaseId}
+                  key={purchaseKey}
                   className="overflow-hidden rounded-xl border border-gray-200 bg-white"
                 >
                   <button
                     type="button"
                     onClick={() =>
                       setExpandedPurchase(
-                        isExpanded
-                          ? null
-                          : purchase._id || purchase.clientPurchaseId
+                        isExpanded ? null : purchaseKey
                       )
                     }
                     className="flex w-full flex-wrap items-center justify-between gap-3 p-4 text-left hover:bg-gray-50"
@@ -751,21 +866,34 @@ export default function Purchases({
                       <p className="font-semibold text-gray-800">
                         {purchase.supplier || 'Proveedor sin especificar'}
                       </p>
+
                       <p className="text-sm text-gray-500">
                         {formatDate(purchase.date)}
                         {purchase.invoiceNumber
                           ? ` · Factura ${purchase.invoiceNumber}`
                           : ''}
                       </p>
+
                       <p className="text-xs text-gray-500">
                         {purchase.items?.length || 0} artículo(s)
                       </p>
+
+                      <span className={`mt-2 inline-flex rounded-full px-2 py-1 text-xs font-medium ${
+                        synced
+                          ? 'bg-green-100 text-green-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}>
+                        {synced
+                          ? 'Sincronizada'
+                          : 'Pendiente de sincronización'}
+                      </span>
                     </div>
 
                     <div className="text-right">
                       <p className="font-bold text-gray-800">
                         {formatMoney(purchase.totalGross)}
                       </p>
+
                       <span className="text-xs text-blue-600">
                         {isExpanded ? 'Ocultar detalle' : 'Ver detalle'}
                       </span>
@@ -781,13 +909,15 @@ export default function Purchases({
                         >
                           <div>
                             <p className="font-medium text-gray-800">
-                              {item.ingredientName}
+                              {item.ingredientName || item.name}
                             </p>
+
                             <p className="text-xs text-gray-500">
                               {formatQuantity(item.packagesCount)} paquete(s)
                               · {formatQuantity(item.packageContent)}{' '}
                               {item.purchaseUnit} por paquete
                             </p>
+
                             <p className="text-xs text-gray-500">
                               Coste por {item.baseUnit}:{' '}
                               {formatMoney(item.costPerBaseUnit)}
@@ -798,6 +928,7 @@ export default function Purchases({
                             <p className="font-semibold text-gray-800">
                               {formatMoney(item.totalGross)}
                             </p>
+
                             <p className="text-xs text-gray-500">
                               IVA {item.vatRate} %
                             </p>
