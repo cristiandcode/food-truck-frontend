@@ -63,7 +63,7 @@ const saleItemSchema = new mongoose.Schema(
   }
 );
 
-// Fotografía del consumo de ingredientes al realizar la venta
+// Fotografía del consumo y del coste de ingredientes al realizar la venta
 const inventoryConsumptionSchema = new mongoose.Schema(
   {
     ingredientId: {
@@ -81,7 +81,7 @@ const inventoryConsumptionSchema = new mongoose.Schema(
       default: "unidad",
     },
 
-    // Admite cantidades decimales positivas
+    // Cantidad consumida en la venta
     quantity: {
       type: Number,
       required: true,
@@ -90,6 +90,32 @@ const inventoryConsumptionSchema = new mongoose.Schema(
           Number.isFinite(value) && value > 0,
         message: "La cantidad consumida debe ser mayor que cero.",
       },
+    },
+
+    // Coste por unidad base: g, ml o unidad
+    costPerBaseUnit: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+
+    // Coste total de la cantidad consumida
+    totalCost: {
+      type: Number,
+      min: 0,
+      default: null,
+    },
+
+    // Indica si existía un coste de compra confirmado
+    costAvailable: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Fecha de actualización del coste utilizado
+    costUpdatedAt: {
+      type: Date,
+      default: null,
     },
   },
   {
@@ -145,7 +171,7 @@ const saleSchema = new mongoose.Schema(
       },
     },
 
-    // Consumo de ingredientes calculado al confirmar la venta
+    // Fotografía histórica del consumo y coste de ingredientes
     inventoryConsumption: {
       type: [inventoryConsumptionSchema],
       default: [],

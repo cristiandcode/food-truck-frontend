@@ -3,6 +3,21 @@ const Inventory = require("../models/Inventory");
 
 const INVENTORY_KEY = "main";
 
+// Campos económicos que solamente deben actualizarse
+// desde el módulo de Compras y costes.
+const PURCHASE_FIELDS = [
+  "supplier",
+  "purchasePrice",
+  "purchaseVatRate",
+  "purchaseVatDeductible",
+  "purchaseQuantity",
+  "purchaseUnit",
+  "baseUnit",
+  "yieldPercentage",
+  "costPerBaseUnit",
+  "costUpdatedAt",
+];
+
 // Formato común de respuesta.
 const formatInventory = (inventory) => ({
   ingredients: inventory.ingredients,
@@ -11,6 +26,34 @@ const formatInventory = (inventory) => ({
   initialized: inventory.initialized,
   updatedAt: inventory.updatedAt,
 });
+
+// Recuperar los campos económicos guardados en MongoDB.
+function preservePurchaseData(newIngredients, currentIngredients) {
+  const currentMap = new Map(
+    currentIngredients.map((ingredient) => [
+      String(ingredient.id),
+      ingredient,
+    ])
+  );
+
+  return newIngredients.map((ingredient) => {
+    const current = currentMap.get(String(ingredient.id));
+
+    if (!current) {
+      return ingredient;
+    }
+
+    const updatedIngredient = {
+      ...ingredient,
+    };
+
+    PURCHASE_FIELDS.forEach((field) => {
+      updatedIngredient[field] = current[field];
+    });
+
+    return updatedIngredient;
+  });
+}
 
 // Obtener el inventario compartido.
 const getInventory = async (req, res) => {
@@ -64,7 +107,6 @@ const initializeInventory = async (req, res) => {
       });
     }
 
-    // Garantizamos que exista el documento.
     await Inventory.findOneAndUpdate(
       { inventoryKey: INVENTORY_KEY },
       {
@@ -82,8 +124,7 @@ const initializeInventory = async (req, res) => {
       }
     );
 
-    // Solo un dispositivo puede realizar la inicialización.
-    // Una vez inicializado, nunca vuelve a aceptar una migración.
+    // Solo un dispositivo puede inicializar el inventario.
     const inventory = await Inventory.findOneAndUpdate(
       {
         inventoryKey: INVENTORY_KEY,
@@ -135,7 +176,7 @@ const initializeInventory = async (req, res) => {
   }
 };
 
-// Guardar cambios con control de versiones.
+// Guardar cambios sin sobrescribir los datos económicos.
 const updateInventory = async (req, res) => {
   try {
     const { ingredients, recipes, revision } = req.body;
@@ -153,6 +194,39 @@ const updateInventory = async (req, res) => {
       });
     }
 
+    // Recuperar la versión actual para conservar los costes.
+    const currentInventory = await Inventory.findOne({
+      inventoryKey: INVENTORY_KEY,
+      initialized: true,
+    }).lean();
+
+    if (!currentInventory) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        message: "El inventario todavía no fue inicializado.",
+        inventory: null,
+      });
+    }
+
+    // Comprobar la revisión antes de preparar la actualización.
+    if (currentInventory.revision !== revision) {
+      return res.status(409).json({
+        success: false,
+        conflict: true,
+        message: "El inventario fue modificado desde otro dispositivo.",
+        inventory: formatInventory(currentInventory),
+      });
+    }
+
+    // Mantener los datos de compra de cada ingrediente existente.
+    const protectedIngredients = preservePurchaseData(
+      ingredients,
+      currentInventory.ingredients || []
+    );
+
+    // La condición de revisión evita sobrescribir cambios
+    // que puedan producirse mientras preparamos la actualización.
     const inventory = await Inventory.findOneAndUpdate(
       {
         inventoryKey: INVENTORY_KEY,
@@ -161,7 +235,7 @@ const updateInventory = async (req, res) => {
       },
       {
         $set: {
-          ingredients,
+          ingredients: protectedIngredients,
           recipes,
         },
         $inc: {
@@ -175,16 +249,16 @@ const updateInventory = async (req, res) => {
     );
 
     if (!inventory) {
-      const currentInventory = await Inventory.findOne({
+      const latestInventory = await Inventory.findOne({
         inventoryKey: INVENTORY_KEY,
       });
 
       return res.status(409).json({
         success: false,
         conflict: true,
-        message: "El inventario fue modificado desde otro dispositivo o todavía no fue inicializado.",
-        inventory: currentInventory
-          ? formatInventory(currentInventory)
+        message: "El inventario fue modificado desde otro dispositivo.",
+        inventory: latestInventory
+          ? formatInventory(latestInventory)
           : null,
       });
     }

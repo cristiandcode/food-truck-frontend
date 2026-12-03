@@ -76,7 +76,34 @@ function getInventoryStorage(key, fallback) {
   }
 }
 
-// Calcular una fotografía del consumo de ingredientes de la venta.
+// Redondear importes monetarios a dos decimales.
+function roundMoney(value) {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}
+
+// Obtener el coste unitario solamente cuando existe un coste válido.
+// No convertir null en cero: null significa que todavía no hay coste registrado.
+function getValidIngredientCost(ingredient) {
+  const rawCost = ingredient.costPerBaseUnit
+
+  if (
+    rawCost === null ||
+    rawCost === undefined ||
+    rawCost === ''
+  ) {
+    return null
+  }
+
+  const cost = Number(rawCost)
+
+  if (!Number.isFinite(cost) || cost < 0) {
+    return null
+  }
+
+  return cost
+}
+
+// Calcular una fotografía del consumo y del coste de ingredientes de la venta.
 function calculateInventoryConsumption(cartItems) {
   const recipes = getInventoryStorage(RECIPES_STORAGE_KEY, {})
   const ingredients = getInventoryStorage(
@@ -118,7 +145,6 @@ function calculateInventoryConsumption(cartItems) {
       const ingredient = ingredientMap.get(ingredientId)
       const recipeQuantity = Number(recipeItem.quantity)
 
-      // Se permiten cantidades decimales positivas.
       if (
         !ingredient ||
         !Number.isFinite(recipeQuantity) ||
@@ -134,17 +160,45 @@ function calculateInventoryConsumption(cartItems) {
       if (existing) {
         existing.quantity += consumedQuantity
       } else {
+        const costPerBaseUnit =
+          getValidIngredientCost(ingredient)
+
         consumptionMap.set(ingredientId, {
           ingredientId,
           name: ingredient.name,
           unit: ingredient.unit || 'unidad',
           quantity: consumedQuantity,
+          costPerBaseUnit,
+          costUpdatedAt: costPerBaseUnit !== null
+            ? ingredient.costUpdatedAt || null
+            : null,
         })
       }
     })
   })
 
-  return Array.from(consumptionMap.values())
+  // Calcular el coste después de agrupar todas las cantidades
+  // del mismo ingrediente para evitar redondeos intermedios.
+  return Array.from(consumptionMap.values()).map((item) => {
+    const costAvailable = item.costPerBaseUnit !== null
+
+    const totalCost = costAvailable
+      ? roundMoney(
+          item.quantity * item.costPerBaseUnit
+        )
+      : null
+
+    return {
+      ingredientId: item.ingredientId,
+      name: item.name,
+      unit: item.unit,
+      quantity: item.quantity,
+      costPerBaseUnit: item.costPerBaseUnit,
+      totalCost,
+      costAvailable,
+      costUpdatedAt: item.costUpdatedAt,
+    }
+  })
 }
 
 // Guardar en la venta solo los datos necesarios del producto.
@@ -183,8 +237,6 @@ function toSaleItem(item, isSeniorCustomer) {
 function POS({ products, onUpdateSafetyChange = NOOP }) {
   const { categories: savedCategories } = useCategories()
 
-  // La categoría "Todos" se mantiene fija.
-  // Las demás se cargan dinámicamente.
   const categories = [
     { id: 'all', name: 'Todos', icon: '🍽️' },
     ...savedCategories.filter(
@@ -260,13 +312,10 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
     setStorageError('')
 
     try {
-      // Recuperar las ventas actuales del almacenamiento.
       const currentSales = getSavedSales()
 
-      // Recuperar o crear el identificador del dispositivo.
       const deviceId = getDeviceId()
 
-      // Calcular el siguiente número de venta.
       const nextSaleNumber =
         currentSales.reduce(
           (highest, sale) =>
@@ -274,16 +323,14 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
           0
         ) + 1
 
-      // Crear los productos con sus importes calculados.
       const saleItems = cart.map((item) =>
         toSaleItem(item, isSeniorCustomer)
       )
 
-      // Calcular el consumo de ingredientes según las recetas actuales.
+      // Guardar consumo y coste según los datos locales actuales.
       const inventoryConsumption =
         calculateInventoryConsumption(cart)
 
-      // Calcular subtotal y descuento en céntimos.
       const subtotalCents = saleItems.reduce(
         (sum, item) =>
           sum + Math.round(item.lineSubtotal * 100),
@@ -298,7 +345,6 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
 
       const totalCents = subtotalCents - discountCents
 
-      // Crear el registro de venta.
       const sale = {
         id: `${Date.now()}-${nextSaleNumber}`,
         saleNumber: nextSaleNumber,
@@ -308,7 +354,7 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
 
         items: saleItems,
 
-        // Fotografía del consumo en el momento de la venta.
+        // Fotografía histórica del consumo y sus costes.
         inventoryConsumption,
 
         subtotal: subtotalCents / 100,
@@ -325,16 +371,13 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
         },
       }
 
-      // Añadir la nueva venta al historial.
       const updatedSales = [sale, ...currentSales]
 
-      // Guardar en localStorage.
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify(updatedSales)
       )
 
-      // Verificar que se haya guardado correctamente.
       const verification = localStorage.getItem(STORAGE_KEY)
 
       if (!verification) {
@@ -352,18 +395,17 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
         throw new Error('La venta no aparece en el almacenamiento.')
       }
 
-      // Actualizar la aplicación después de guardar correctamente.
       setCompletedSale(sale)
 
       clearCart()
       setShowCheckout(false)
 
       console.log('Venta guardada correctamente:', sale)
-      console.log('Consumo de ingredientes:', inventoryConsumption)
+      console.log('Consumo y costes de ingredientes:', inventoryConsumption)
       console.log('Identificador del dispositivo:', deviceId)
       console.log('Total de ventas guardadas:', updatedSales.length)
 
-      // Intentar sincronizar después de guardar la venta localmente.
+      // Intentar sincronizar después de guardar localmente.
       // Si falla, la venta permanece pendiente en el navegador.
       syncSale(sale)
         .then((result) => {

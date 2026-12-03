@@ -1,11 +1,27 @@
 
 import { authenticatedFetch } from './authService'
+import { getRemoteInventory } from './inventoryService'
 
 const API_URL =
   import.meta.env.VITE_API_URL || 'http://localhost:5000'
 
 const PURCHASES_STORAGE_KEY = 'lubinin_purchases'
-const SYNC_IN_PROGRESS_KEY = 'lubinin_purchases_sync'
+const INVENTORY_INGREDIENTS_KEY = 'lubinin_inventory_ingredients'
+const PENDING_INVENTORY_KEY = 'lubinin_inventory_pending_sync'
+
+// Campos administrados por el registro de compras.
+const PURCHASE_COST_FIELDS = [
+  'supplier',
+  'purchasePrice',
+  'purchaseVatRate',
+  'purchaseVatDeductible',
+  'purchaseQuantity',
+  'purchaseUnit',
+  'baseUnit',
+  'yieldPercentage',
+  'costPerBaseUnit',
+  'costUpdatedAt',
+]
 
 // Evita dos sincronizaciones simultáneas en la misma pestaña.
 let syncInProgress = false
@@ -141,6 +157,170 @@ async function readJsonResponse(response, operation) {
   return data
 }
 
+// Actualizar exclusivamente los datos de compra y coste
+// de los ingredientes existentes, sin reemplazar el inventario.
+function mergeIngredientCosts(localIngredients, remoteIngredients) {
+  if (
+    !Array.isArray(localIngredients) ||
+    !Array.isArray(remoteIngredients)
+  ) {
+    return localIngredients
+  }
+
+  const remoteMap = new Map(
+    remoteIngredients
+      .filter((ingredient) => ingredient?.id !== undefined)
+      .map((ingredient) => [
+        String(ingredient.id),
+        ingredient,
+      ])
+  )
+
+  return localIngredients.map((localIngredient) => {
+    const remoteIngredient = remoteMap.get(
+      String(localIngredient.id)
+    )
+
+    if (!remoteIngredient) return localIngredient
+
+    const updatedIngredient = {
+      ...localIngredient,
+    }
+
+    PURCHASE_COST_FIELDS.forEach((field) => {
+      if (
+        Object.prototype.hasOwnProperty.call(
+          remoteIngredient,
+          field
+        )
+      ) {
+        updatedIngredient[field] = remoteIngredient[field]
+      }
+    })
+
+    return updatedIngredient
+  })
+}
+
+// Refrescar los costes locales después de registrar una compra.
+// También actualiza los ingredientes del snapshot pendiente,
+// sin modificar recetas ni su revisión de sincronización.
+async function refreshLocalInventoryCosts() {
+  if (!isBrowser()) return false
+
+  try {
+    const remoteInventory = await getRemoteInventory()
+
+    const remoteIngredients = Array.isArray(
+      remoteInventory?.ingredients
+    )
+      ? remoteInventory.ingredients
+      : null
+
+    if (!remoteIngredients) {
+      console.warn(
+        'El servidor no devolvió una lista válida de ingredientes.'
+      )
+      return false
+    }
+
+    // Actualizar inventario local.
+    const savedLocal = localStorage.getItem(
+      INVENTORY_INGREDIENTS_KEY
+    )
+
+    if (savedLocal) {
+      try {
+        const parsedLocal = JSON.parse(savedLocal)
+
+        if (Array.isArray(parsedLocal)) {
+          const mergedIngredients = mergeIngredientCosts(
+            parsedLocal,
+            remoteIngredients
+          )
+
+          localStorage.setItem(
+            INVENTORY_INGREDIENTS_KEY,
+            JSON.stringify(mergedIngredients)
+          )
+        } else if (
+          parsedLocal &&
+          Array.isArray(parsedLocal.ingredients)
+        ) {
+          const mergedIngredients = mergeIngredientCosts(
+            parsedLocal.ingredients,
+            remoteIngredients
+          )
+
+          localStorage.setItem(
+            INVENTORY_INGREDIENTS_KEY,
+            JSON.stringify({
+              ...parsedLocal,
+              ingredients: mergedIngredients,
+            })
+          )
+        }
+      } catch (error) {
+        console.error(
+          'Error actualizando los costes locales:',
+          error
+        )
+      }
+    }
+
+    // Actualizar también los ingredientes del snapshot pendiente.
+    // No se modifican recetas ni baseRevision.
+    const savedPending = localStorage.getItem(
+      PENDING_INVENTORY_KEY
+    )
+
+    if (savedPending) {
+      try {
+        const pending = JSON.parse(savedPending)
+
+        if (
+          pending &&
+          Array.isArray(pending.ingredients)
+        ) {
+          pending.ingredients = mergeIngredientCosts(
+            pending.ingredients,
+            remoteIngredients
+          )
+
+          localStorage.setItem(
+            PENDING_INVENTORY_KEY,
+            JSON.stringify(pending)
+          )
+        }
+      } catch (error) {
+        console.error(
+          'Error actualizando los costes del inventario pendiente:',
+          error
+        )
+      }
+    }
+
+    // Avisar a la aplicación para que actualice sus datos en memoria.
+    window.dispatchEvent(
+      new Event('lubinin:inventory-costs-updated')
+    )
+
+    console.log(
+      'Costes de ingredientes actualizados desde MongoDB.'
+    )
+
+    return true
+  } catch (error) {
+    // La compra puede estar registrada aunque falle esta consulta.
+    console.warn(
+      'La compra se sincronizó, pero no se pudieron actualizar los costes locales:',
+      error.message
+    )
+
+    return false
+  }
+}
+
 // Envía una compra a MongoDB.
 async function sendPurchaseToServer(purchase) {
   const response = await authenticatedFetch(
@@ -168,7 +348,7 @@ async function sendPurchaseToServer(purchase) {
   )
 }
 
-// Registra localmente una compra antes de intentar sincronizarla.
+// Registrar localmente una compra antes de intentar sincronizarla.
 export async function createRemotePurchase(purchase) {
   if (!purchase?.clientPurchaseId) {
     throw new Error('La compra no tiene un identificador válido.')
@@ -181,7 +361,7 @@ export async function createRemotePurchase(purchase) {
       item.clientPurchaseId === purchase.clientPurchaseId
   )
 
-  // Evita guardar dos veces la misma compra en el dispositivo.
+  // Evitar guardar dos veces la misma compra en el dispositivo.
   if (existing) {
     return existing
   }
@@ -215,7 +395,7 @@ export async function createRemotePurchase(purchase) {
   )
 }
 
-// Sincroniza las compras pendientes con MongoDB.
+// Sincronizar las compras pendientes con MongoDB.
 export async function syncPendingPurchases() {
   if (!isBrowser() || syncInProgress) {
     return {
@@ -283,8 +463,7 @@ export async function syncPendingPurchases() {
           error.message
         )
 
-        // Si hay un error de autenticación o de servidor,
-        // detenemos el intento para no repetir errores innecesarios.
+        // Detener ante errores de autenticación o errores 4xx.
         if (
           error.status === 401 ||
           error.status === 403
@@ -301,6 +480,12 @@ export async function syncPendingPurchases() {
     syncInProgress = false
   }
 
+  // Si al menos una compra se registró o se reconoció
+  // como duplicada por el servidor, consultar el inventario actualizado.
+  if (synced > 0) {
+    await refreshLocalInventoryCosts()
+  }
+
   const pending = readLocalPurchases().filter(
     (item) => item.localSyncStatus !== 'synced'
   ).length
@@ -311,7 +496,7 @@ export async function syncPendingPurchases() {
   }
 }
 
-// Consulta MongoDB y combina el resultado con el historial local.
+// Consultar MongoDB y combinar el resultado con el historial local.
 export async function getRemotePurchases() {
   const localPurchases = readLocalPurchases()
 
@@ -335,7 +520,7 @@ export async function getRemotePurchases() {
         .map((item) => [item.clientPurchaseId, item])
     )
 
-    // Si MongoDB ya tiene una compra, la marcamos como sincronizada.
+    // Si MongoDB ya tiene una compra, marcarla como sincronizada.
     const updatedLocal = localPurchases.map((local) => {
       const remote = remoteByClientId.get(
         local.clientPurchaseId
@@ -354,7 +539,7 @@ export async function getRemotePurchases() {
       }
     })
 
-    // Conservamos también las compras que todavía no llegaron al servidor.
+    // Conservar también las compras que todavía no llegaron al servidor.
     const merged = [
       ...updatedLocal,
       ...Array.from(remoteByClientId.values()).map((item) => ({
