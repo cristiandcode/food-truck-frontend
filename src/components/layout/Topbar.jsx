@@ -5,6 +5,7 @@ function Topbar({ activePage, onNavigate }) {
     { id: 'sales', label: 'Ventas', icon: '📋' },
     { id: 'products', label: 'Productos', icon: '📦' },
     { id: 'inventory', label: 'Almacén', icon: '🏬' },
+    { id: 'purchases', label: 'Compras y costes', icon: '💰' },
   ]
 
   return (
@@ -22,7 +23,7 @@ function Topbar({ activePage, onNavigate }) {
       </div>
 
       {/* Navegación */}
-      <nav className="order-3 flex w-full gap-2 sm:order-none sm:w-auto">
+      <nav className="order-3 flex w-full flex-wrap gap-2 sm:order-none sm:w-auto">
         {navigationItems.map((item) => (
           <button
             key={item.id}

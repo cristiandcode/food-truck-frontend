@@ -118,10 +118,11 @@ function calculateInventoryConsumption(cartItems) {
       const ingredient = ingredientMap.get(ingredientId)
       const recipeQuantity = Number(recipeItem.quantity)
 
+      // Se permiten cantidades decimales positivas.
       if (
         !ingredient ||
-        !Number.isInteger(recipeQuantity) ||
-        recipeQuantity < 1
+        !Number.isFinite(recipeQuantity) ||
+        recipeQuantity <= 0
       ) {
         return
       }

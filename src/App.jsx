@@ -9,6 +9,7 @@ import POS from './pages/POS'
 import Sales from './pages/Sales'
 import Products from './pages/Products'
 import Inventory from './pages/Inventory'
+import Purchases from './pages/Purchases'
 
 import { products as initialProducts } from './data/products'
 import { syncPendingSales } from './services/syncService'
@@ -22,12 +23,12 @@ import {
 } from './services/productsService'
 
 import {
-  getAuthToken,
   loginWithPin,
   logout,
 } from './services/authService'
 
 const PRODUCTS_STORAGE_KEY = 'lubinin_products'
+const INVENTORY_INGREDIENTS_KEY = 'lubinin_inventory_ingredients'
 
 // Normalizar productos para mantener una estructura consistente
 function normalizeProduct(product) {
@@ -70,6 +71,38 @@ function getSavedProducts() {
     )
 
     return initialProducts.map(normalizeProduct)
+  }
+}
+
+// Recuperar ingredientes guardados localmente en Almacén
+function getSavedIngredients() {
+  try {
+    const savedIngredients = localStorage.getItem(
+      INVENTORY_INGREDIENTS_KEY
+    )
+
+    if (!savedIngredients) {
+      return []
+    }
+
+    const parsedIngredients = JSON.parse(savedIngredients)
+
+    if (Array.isArray(parsedIngredients)) {
+      return parsedIngredients
+    }
+
+    if (Array.isArray(parsedIngredients?.ingredients)) {
+      return parsedIngredients.ingredients
+    }
+
+    return []
+  } catch (error) {
+    console.error(
+      'Error al recuperar los ingredientes:',
+      error
+    )
+
+    return []
   }
 }
 
@@ -665,6 +698,9 @@ function App() {
     (product) => !product.deleted
   )
 
+  // Recuperar ingredientes locales para Compras y costes
+  const inventoryIngredients = getSavedIngredients()
+
   // Mantener identificadores únicos aunque se elimine el producto con ID más alto
   const nextProductId =
     products.reduce(
@@ -779,9 +815,16 @@ function App() {
           onProductsChange={handleProductsChange}
         />
       )}
-        {activePage === 'inventory' && (
-    <Inventory products={visibleProducts} />
-  )}
+
+      {activePage === 'inventory' && (
+        <Inventory products={visibleProducts} />
+      )}
+
+      {activePage === 'purchases' && (
+        <Purchases
+          ingredients={inventoryIngredients}
+        />
+      )}
     </div>
   )
 }

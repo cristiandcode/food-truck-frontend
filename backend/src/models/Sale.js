@@ -81,10 +81,15 @@ const inventoryConsumptionSchema = new mongoose.Schema(
       default: "unidad",
     },
 
+    // Admite cantidades decimales positivas
     quantity: {
       type: Number,
       required: true,
-      min: 1,
+      validate: {
+        validator: (value) =>
+          Number.isFinite(value) && value > 0,
+        message: "La cantidad consumida debe ser mayor que cero.",
+      },
     },
   },
   {

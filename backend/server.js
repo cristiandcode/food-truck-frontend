@@ -11,6 +11,7 @@ const productRoutes = require("./src/routes/productRoutes");
 const categoryRoutes = require("./src/routes/categoryRoutes");
 const authRoutes = require("./src/routes/authRoutes");
 const inventoryRoutes = require("./src/routes/inventoryRoutes");
+const purchaseRoutes = require("./src/routes/purchaseRoutes");
 
 const { requireAuth } = require("./src/middleware/auth");
 
@@ -36,6 +37,7 @@ app.use("/api/sales", requireAuth, saleRoutes);
 app.use("/api/products", requireAuth, productRoutes);
 app.use("/api/categories", requireAuth, categoryRoutes);
 app.use("/api/inventory", requireAuth, inventoryRoutes);
+app.use("/api/purchases", requireAuth, purchaseRoutes);
 
 // Puerto del servidor
 const PORT = process.env.PORT || 5000;

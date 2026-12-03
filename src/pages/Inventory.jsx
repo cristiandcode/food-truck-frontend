@@ -1,3 +1,4 @@
+
 import { useEffect, useRef, useState } from 'react'
 
 import {
@@ -13,6 +14,12 @@ const RECIPES_STORAGE_KEY = 'lubinin_inventory_recipes'
 const SALES_STORAGE_KEY = 'lubinin_sales'
 const PENDING_INVENTORY_KEY = 'lubinin_inventory_pending_sync'
 
+const INGREDIENT_UNITS = [
+  { value: 'g', label: 'Gramos (g)' },
+  { value: 'ml', label: 'Mililitros (ml)' },
+  { value: 'unidad', label: 'Unidades' },
+]
+
 function readStorage(key, fallback) {
   try {
     const saved = localStorage.getItem(key)
@@ -26,8 +33,6 @@ function readStorage(key, fallback) {
 function mergeSales(localSales, remoteSales) {
   const salesMap = new Map()
 
-  // Primero incorporamos las ventas locales.
-  // Así no perdemos operaciones que todavía no llegaron al servidor.
   localSales.forEach((sale) => {
     const saleId = sale.id || sale.clientSaleId
 
@@ -41,7 +46,6 @@ function mergeSales(localSales, remoteSales) {
     })
   })
 
-  // Después incorporamos las ventas confirmadas por MongoDB.
   remoteSales.forEach((remoteSale) => {
     const saleId = remoteSale.clientSaleId || remoteSale.id
 
@@ -50,7 +54,6 @@ function mergeSales(localSales, remoteSales) {
     const normalizedId = String(saleId)
     const localSale = salesMap.get(normalizedId)
 
-    // Si la venta no existía localmente, se incorpora directamente.
     if (!localSale) {
       salesMap.set(normalizedId, {
         ...remoteSale,
@@ -67,26 +70,16 @@ function mergeSales(localSales, remoteSales) {
     const remoteIsCancelled =
       remoteSale.status === 'cancelled'
 
-    // MongoDB es la fuente de los importes, descuentos,
-    // productos y datos definitivos de la venta.
     const mergedSale = {
       ...localSale,
       ...remoteSale,
-
-      // Conservamos el identificador local.
       id: normalizedId,
-
-      // Si la venta existe en MongoDB, está sincronizada.
       syncStatus: 'synced',
-
-      // Conservamos los datos de seguimiento local.
       syncAttempts: localSale.syncAttempts || 0,
       lastSyncAttempt: localSale.lastSyncAttempt || null,
       lastSyncError: null,
     }
 
-    // Una cancelación local pendiente nunca debe desaparecer
-    // porque MongoDB todavía devuelva la venta como activa.
     if (localWasCancelled) {
       mergedSale.status = 'cancelled'
       mergedSale.cancelledAt =
@@ -95,7 +88,6 @@ function mergeSales(localSales, remoteSales) {
       mergedSale.cancelSynced =
         remoteIsCancelled || localSale.cancelSynced === true
     } else if (remoteIsCancelled) {
-      // Si MongoDB ya tiene la venta cancelada, respetamos ese estado.
       mergedSale.status = 'cancelled'
       mergedSale.cancelledAt = remoteSale.cancelledAt
       mergedSale.cancelSynced = true
@@ -254,6 +246,7 @@ function Inventory({ products = [] }) {
   const [customEnd, setCustomEnd] = useState(getTodayString)
 
   const [ingredientName, setIngredientName] = useState('')
+  const [ingredientUnit, setIngredientUnit] = useState('unidad')
   const [editingId, setEditingId] = useState(null)
 
   const [selectedProductId, setSelectedProductId] = useState('')
@@ -261,18 +254,13 @@ function Inventory({ products = [] }) {
   const [ingredientToAdd, setIngredientToAdd] = useState('')
   const [quantityToAdd, setQuantityToAdd] = useState('1')
 
-  // Avisos visuales dentro de Almacén.
   const [notice, setNotice] = useState(null)
-
-  // Ingrediente pendiente de confirmación para eliminar.
   const [ingredientToDelete, setIngredientToDelete] = useState(null)
 
-  // Estado de sincronización del inventario.
   const [inventoryReady, setInventoryReady] = useState(false)
   const [syncStatus, setSyncStatus] = useState('loading')
   const [syncTrigger, setSyncTrigger] = useState(0)
 
-  // Referencias para evitar sobrescribir datos durante la carga inicial.
   const revisionRef = useRef(0)
   const serverInitializedRef = useRef(false)
   const pendingRef = useRef(null)
@@ -312,10 +300,7 @@ function Inventory({ products = [] }) {
         revisionRef.current = Number(remote.revision) || 0
         serverInitializedRef.current = remote.initialized === true
 
-        // El servidor ya tiene un inventario inicializado.
         if (remote.initialized === true) {
-          // Si hay cambios locales pendientes, los conservamos.
-          // No reemplazamos esos cambios con la versión remota.
           if (savedPending) {
             skipNextSyncRef.current = true
 
@@ -339,7 +324,6 @@ function Inventory({ products = [] }) {
             return
           }
 
-          // Sin cambios pendientes, MongoDB es la fuente principal.
           const remoteIngredients = Array.isArray(remote.ingredients)
             ? remote.ingredients
             : []
@@ -370,8 +354,6 @@ function Inventory({ products = [] }) {
           return
         }
 
-        // MongoDB todavía no fue inicializado.
-        // Si hay datos locales, intentamos migrarlos.
         if (
           savedPending ||
           hasInventoryData(localIngredients, localRecipes)
@@ -406,8 +388,6 @@ function Inventory({ products = [] }) {
           return
         }
 
-        // Un dispositivo nuevo y vacío no inicializa el servidor.
-        // Espera a que el dispositivo original aporte sus datos.
         skipNextSyncRef.current = true
         setSyncStatus('waiting')
         setInventoryReady(true)
@@ -419,7 +399,6 @@ function Inventory({ products = [] }) {
           error.message
         )
 
-        // Si hay datos locales, se conservan para trabajar sin conexión.
         if (
           savedPending ||
           hasInventoryData(localIngredients, localRecipes)
@@ -476,7 +455,6 @@ function Inventory({ products = [] }) {
       JSON.stringify(recipes)
     )
 
-    // La carga inicial no debe generar una modificación nueva.
     if (skipNextSyncRef.current) {
       skipNextSyncRef.current = false
       return
@@ -524,7 +502,6 @@ function Inventory({ products = [] }) {
         let remote
 
         if (!serverInitializedRef.current) {
-          // Primera migración: solo se intenta una vez si hay datos.
           if (!hasInventoryData(
             pending.ingredients,
             pending.recipes
@@ -567,8 +544,6 @@ function Inventory({ products = [] }) {
 
           setSyncStatus('synced')
         } else if (currentPending) {
-          // Hubo cambios mientras se enviaba la petición.
-          // Conservamos los cambios nuevos y usamos la nueva revisión.
           const updatedPending = {
             ...currentPending,
             baseRevision: revisionRef.current,
@@ -593,8 +568,6 @@ function Inventory({ products = [] }) {
         )
 
         if (error.status === 409 || error.conflict) {
-          // No reemplazamos los datos locales ni los del servidor.
-          // El usuario debe revisar el conflicto antes de continuar.
           syncBlockedRef.current = true
           setSyncStatus('conflict')
         } else {
@@ -628,7 +601,6 @@ function Inventory({ products = [] }) {
     }
   }, [])
 
-  // Reintentar manualmente los cambios pendientes.
   function retryInventorySync() {
     if (!pendingRef.current) return
 
@@ -637,7 +609,6 @@ function Inventory({ products = [] }) {
     setSyncTrigger((current) => current + 1)
   }
 
-  // Ocultar automáticamente los avisos.
   useEffect(() => {
     if (!notice) return
 
@@ -653,8 +624,6 @@ function Inventory({ products = [] }) {
     const savedSales = readStorage(SALES_STORAGE_KEY, [])
     const localSales = Array.isArray(savedSales) ? savedSales : []
 
-    // Mostramos inmediatamente las ventas locales.
-    // Si falla la conexión, estos datos siguen disponibles.
     setSales(localSales)
 
     try {
@@ -664,7 +633,6 @@ function Inventory({ products = [] }) {
         ? remoteSales
         : []
 
-      // Unificar ventas locales y remotas sin duplicados.
       const unifiedSales = mergeSales(
         localSales,
         validRemoteSales
@@ -672,7 +640,6 @@ function Inventory({ products = [] }) {
 
       setSales(unifiedSales)
 
-      // Guardar la información unificada como copia local.
       localStorage.setItem(
         SALES_STORAGE_KEY,
         JSON.stringify(unifiedSales)
@@ -683,7 +650,6 @@ function Inventory({ products = [] }) {
         error.message
       )
 
-      // Si el servidor no responde, mantenemos las ventas locales.
       setSales(localSales)
     }
   }
@@ -722,14 +688,12 @@ function Inventory({ products = [] }) {
     (product) => String(product.id) === selectedProductId
   )
 
-  // Calcular el período seleccionado.
   const dateRange = getPeriodRange(
     selectedPeriod,
     customStart,
     customEnd
   )
 
-  // Excluir ventas canceladas y aplicar el filtro de fechas.
   const filteredSales = dateRange.valid
     ? sales.filter((sale) => {
         if (
@@ -845,11 +809,11 @@ function Inventory({ products = [] }) {
     ingredientConsumptionMap.values()
   ).sort((a, b) => b.quantity - a.quantity)
 
-  // Detectar ventas antiguas que no tienen fotografía de receta.
   const salesWithoutConsumptionData = filteredSales.filter(
     (sale) => !Array.isArray(sale.inventoryConsumption)
   ).length
 
+  // Crear o editar ingredientes, incluyendo su unidad de medida.
   function handleIngredientSubmit(event) {
     event.preventDefault()
 
@@ -859,7 +823,13 @@ function Inventory({ products = [] }) {
     if (editingId !== null) {
       setIngredients((current) =>
         current.map((item) =>
-          item.id === editingId ? { ...item, name } : item
+          item.id === editingId
+            ? {
+                ...item,
+                name,
+                unit: ingredientUnit,
+              }
+            : item
         )
       )
 
@@ -873,7 +843,7 @@ function Inventory({ products = [] }) {
         {
           id: `ingredient-${Date.now()}`,
           name,
-          unit: 'unidad',
+          unit: ingredientUnit,
         },
       ])
 
@@ -884,11 +854,13 @@ function Inventory({ products = [] }) {
     }
 
     setIngredientName('')
+    setIngredientUnit('unidad')
     setEditingId(null)
   }
 
   function handleEditIngredient(ingredient) {
     setIngredientName(ingredient.name)
+    setIngredientUnit(ingredient.unit || 'unidad')
     setEditingId(ingredient.id)
   }
 
@@ -929,6 +901,7 @@ function Inventory({ products = [] }) {
 
     if (editingId === id) {
       setIngredientName('')
+      setIngredientUnit('unidad')
       setEditingId(null)
     }
 
@@ -947,15 +920,16 @@ function Inventory({ products = [] }) {
     setQuantityToAdd('1')
   }
 
+  // Las recetas ahora admiten cantidades decimales.
   function handleAddRecipeIngredient() {
     if (!ingredientToAdd) return
 
     const quantity = Number(quantityToAdd)
 
-    if (!Number.isInteger(quantity) || quantity < 1) {
+    if (!Number.isFinite(quantity) || quantity <= 0) {
       setNotice({
         type: 'error',
-        message: 'La cantidad debe ser un número entero mayor que cero.',
+        message: 'La cantidad debe ser un número mayor que cero.',
       })
       return
     }
@@ -1020,6 +994,7 @@ function Inventory({ products = [] }) {
 
   function cancelIngredientEdit() {
     setIngredientName('')
+    setIngredientUnit('unidad')
     setEditingId(null)
   }
 
@@ -1386,27 +1361,63 @@ function Inventory({ products = [] }) {
           </div>
 
           <form onSubmit={handleIngredientSubmit} className="mb-5">
-            <label className="mb-2 block text-sm font-semibold text-[#26332d]">
-              Nombre del ingrediente
-            </label>
+            <div className="mb-3">
+              <label
+                htmlFor="ingredient-name"
+                className="mb-2 block text-sm font-semibold text-[#26332d]"
+              >
+                Nombre del ingrediente
+              </label>
 
-            <div className="flex flex-col gap-2 sm:flex-row">
               <input
+                id="ingredient-name"
                 type="text"
                 value={ingredientName}
                 onChange={(event) =>
                   setIngredientName(event.target.value)
                 }
                 placeholder="Ej. Carne de hamburguesa"
-                className="min-w-0 flex-1 rounded-xl border border-[#ddd8cc] px-4 py-3 text-sm outline-none focus:border-[#26332d]"
+                className="w-full rounded-xl border border-[#ddd8cc] px-4 py-3 text-sm outline-none focus:border-[#26332d]"
               />
+            </div>
 
+            <div className="mb-3">
+              <label
+                htmlFor="ingredient-unit"
+                className="mb-2 block text-sm font-semibold text-[#26332d]"
+              >
+                Unidad de medida
+              </label>
+
+              <select
+                id="ingredient-unit"
+                value={ingredientUnit}
+                onChange={(event) =>
+                  setIngredientUnit(event.target.value)
+                }
+                className="w-full rounded-xl border border-[#ddd8cc] bg-white px-4 py-3 text-sm outline-none focus:border-[#26332d]"
+              >
+                {INGREDIENT_UNITS.map((unit) => (
+                  <option key={unit.value} value={unit.value}>
+                    {unit.label}
+                  </option>
+                ))}
+              </select>
+
+              {editingId !== null && (
+                <p className="mt-2 text-xs leading-relaxed text-amber-700">
+                  Atención: cambiar la unidad modifica cómo se interpretarán las cantidades de este ingrediente en las recetas actuales. Revisalas después de guardar.
+                </p>
+              )}
+            </div>
+
+            <div className="flex flex-col gap-2 sm:flex-row">
               <button
                 type="submit"
                 disabled={!ingredientName.trim()}
-                className="rounded-xl bg-[#26332d] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#35483e] disabled:cursor-not-allowed disabled:opacity-40"
+                className="w-full rounded-xl bg-[#26332d] px-5 py-3 text-sm font-bold text-white transition hover:bg-[#35483e] disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {editingId !== null ? 'Guardar' : 'Agregar'}
+                {editingId !== null ? 'Guardar cambios' : 'Agregar ingrediente'}
               </button>
             </div>
 
@@ -1438,7 +1449,7 @@ function Inventory({ products = [] }) {
                     </p>
 
                     <p className="text-xs text-gray-500">
-                      Unidad: {ingredient.unit}
+                      Unidad: {ingredient.unit || 'unidad'}
                     </p>
                   </div>
 
@@ -1513,7 +1524,7 @@ function Inventory({ products = [] }) {
             </h4>
 
             <p className="mb-5 text-sm text-gray-500">
-              Indicá cuántas unidades de cada ingrediente utiliza una unidad de este producto.
+              Indicá cuánta cantidad de cada ingrediente utiliza una unidad de este producto. Podés utilizar números enteros o decimales.
             </p>
 
             {ingredients.length === 0 ? (
@@ -1522,7 +1533,7 @@ function Inventory({ products = [] }) {
               </p>
             ) : (
               <>
-                <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_120px_auto]">
+                <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-[1fr_140px_auto]">
                   <select
                     value={ingredientToAdd}
                     onChange={(event) =>
@@ -1534,15 +1545,15 @@ function Inventory({ products = [] }) {
 
                     {ingredients.map((ingredient) => (
                       <option key={ingredient.id} value={ingredient.id}>
-                        {ingredient.name}
+                        {ingredient.name} ({ingredient.unit || 'unidad'})
                       </option>
                     ))}
                   </select>
 
                   <input
                     type="number"
-                    min="1"
-                    step="1"
+                    min="0.001"
+                    step="any"
                     value={quantityToAdd}
                     onChange={(event) =>
                       setQuantityToAdd(event.target.value)
@@ -1556,14 +1567,18 @@ function Inventory({ products = [] }) {
                     onClick={handleAddRecipeIngredient}
                     disabled={
                       !ingredientToAdd ||
-                      !Number.isInteger(Number(quantityToAdd)) ||
-                      Number(quantityToAdd) < 1
+                      !Number.isFinite(Number(quantityToAdd)) ||
+                      Number(quantityToAdd) <= 0
                     }
                     className="rounded-xl bg-[#53675a] px-5 py-3 text-sm font-bold text-white hover:bg-[#405347] disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     + Agregar
                   </button>
                 </div>
+
+                <p className="mb-5 text-xs text-gray-400">
+                  Ejemplos: 150 g de carne, 30 g de cheddar, 120 ml de leche o 1 unidad de pan.
+                </p>
 
                 {draftIngredients.length === 0 ? (
                   <p className="rounded-xl bg-[#f8f7f3] p-4 text-sm text-gray-500">
@@ -1589,7 +1604,7 @@ function Inventory({ products = [] }) {
                             </p>
 
                             <p className="text-xs text-gray-500">
-                              {item.quantity} {ingredient.unit} por producto
+                              {item.quantity} {ingredient.unit || 'unidad'} por producto
                             </p>
                           </div>
 
