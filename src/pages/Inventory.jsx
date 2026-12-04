@@ -278,18 +278,36 @@ function Inventory({ products = [] }) {
         []
       )
 
-      const localRecipes = readStorage(
+      const storedLocalRecipes = readStorage(
         RECIPES_STORAGE_KEY,
         {}
       )
 
-      const savedPending = readStorage(
+      const localRecipes = storedLocalRecipes
+
+      const storedPending = readStorage(
         PENDING_INVENTORY_KEY,
         null
       )
 
+      const savedPending = storedPending
+        ? {
+            ...storedPending,
+            ingredients: Array.isArray(storedPending.ingredients)
+              ? storedPending.ingredients
+              : localIngredients,
+            recipes: storedPending.recipes || localRecipes,
+          }
+        : null
+
       if (savedPending) {
         pendingRef.current = savedPending
+
+        // Persistir el snapshot pendiente ya corregido.
+        localStorage.setItem(
+          PENDING_INVENTORY_KEY,
+          JSON.stringify(savedPending)
+        )
       }
 
       try {
@@ -328,11 +346,13 @@ function Inventory({ products = [] }) {
             ? remote.ingredients
             : []
 
-          const remoteRecipes =
+          const storedRemoteRecipes =
             remote.recipes &&
             typeof remote.recipes === 'object'
               ? remote.recipes
               : {}
+
+          const remoteRecipes = storedRemoteRecipes
 
           skipNextSyncRef.current = true
 
@@ -348,6 +368,7 @@ function Inventory({ products = [] }) {
 
           setIngredients(remoteIngredients)
           setRecipes(remoteRecipes)
+
           setSyncStatus('synced')
           setInventoryReady(true)
 
@@ -600,6 +621,79 @@ function Inventory({ products = [] }) {
       window.removeEventListener('online', handleOnline)
     }
   }, [])
+
+  // Mantener las recetas visibles y actualizadas en todos los dispositivos.
+  // Nunca descargar encima de cambios locales pendientes o de una sincronización activa.
+  useEffect(() => {
+    if (!inventoryReady) return
+
+    let cancelled = false
+
+    async function refreshSharedInventory() {
+      if (
+        pendingRef.current ||
+        syncInProgressRef.current ||
+        syncBlockedRef.current
+      ) {
+        return
+      }
+
+      try {
+        const remote = await getRemoteInventory()
+        if (cancelled || !remote || remote.initialized !== true) return
+
+        const remoteRevision = Number(remote.revision) || 0
+        if (remoteRevision === revisionRef.current) return
+
+        const remoteIngredients = Array.isArray(remote.ingredients)
+          ? remote.ingredients
+          : []
+        const remoteRecipes =
+          remote.recipes &&
+          typeof remote.recipes === 'object' &&
+          !Array.isArray(remote.recipes)
+            ? remote.recipes
+            : {}
+
+        // Actualizar la revisión antes de cambiar el estado local.
+        revisionRef.current = remoteRevision
+        serverInitializedRef.current = true
+        skipNextSyncRef.current = true
+
+        localStorage.setItem(
+          INGREDIENTS_STORAGE_KEY,
+          JSON.stringify(remoteIngredients)
+        )
+        localStorage.setItem(
+          RECIPES_STORAGE_KEY,
+          JSON.stringify(remoteRecipes)
+        )
+
+        setIngredients(remoteIngredients)
+        setRecipes(remoteRecipes)
+        setSyncStatus('synced')
+      } catch (error) {
+        if (!cancelled) {
+          console.warn(
+            'No se pudo actualizar el inventario compartido:',
+            error.message
+          )
+        }
+      }
+    }
+
+    refreshSharedInventory()
+    const interval = window.setInterval(refreshSharedInventory, 10000)
+    const handleFocus = () => refreshSharedInventory()
+
+    window.addEventListener('focus', handleFocus)
+
+    return () => {
+      cancelled = true
+      window.clearInterval(interval)
+      window.removeEventListener('focus', handleFocus)
+    }
+  }, [inventoryReady])
 
   function retryInventorySync() {
     if (!pendingRef.current) return
