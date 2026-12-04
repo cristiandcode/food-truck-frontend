@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getRemoteSales } from '../services/salesService'
 
@@ -100,6 +99,102 @@ function isCancelled(sale) {
 }
 
 /* =========================================================
+   LECTURA COMPATIBLE DE INGREDIENTES HISTÓRICOS
+========================================================= */
+
+// Nombre del ingrediente: admite las distintas estructuras
+// que pueden aparecer en fotografías históricas.
+function getIngredientName(ingredient) {
+  return (
+    ingredient?.ingredientName ||
+    ingredient?.name ||
+    ingredient?.nameSnapshot ||
+    ingredient?.ingredient ||
+    'Ingrediente sin nombre'
+  )
+}
+
+// Cantidad total consumida en la venta.
+function getIngredientQuantity(ingredient) {
+  return (
+    ingredient?.totalQuantity ??
+    ingredient?.quantity ??
+    ingredient?.quantityPerUnit ??
+    ingredient?.consumedQuantity ??
+    ingredient?.amount ??
+    null
+  )
+}
+
+// Unidad de medida.
+function getIngredientUnit(ingredient) {
+  return (
+    ingredient?.unit ||
+    ingredient?.baseUnit ||
+    ingredient?.measurementUnit ||
+    ''
+  )
+}
+
+// Coste total histórico del ingrediente.
+// Se prioriza totalCost porque representa el coste de toda
+// la cantidad consumida en esta línea de venta.
+function getIngredientTotalCost(ingredient) {
+  const possibleValues = [
+    ingredient?.totalCost,
+    ingredient?.costTotal,
+    ingredient?.lineTotal,
+    ingredient?.totalIngredientCost,
+    ingredient?.cost,
+  ]
+
+  for (const value of possibleValues) {
+    if (
+      value !== null &&
+      value !== undefined &&
+      value !== '' &&
+      Number.isFinite(Number(value))
+    ) {
+      return Number(value)
+    }
+  }
+
+  return null
+}
+
+function isIngredientCostAvailable(ingredient) {
+  const explicitAvailability =
+    ingredient?.costAvailable ??
+    ingredient?.available ??
+    ingredient?.hasCost
+
+  const totalCost = getIngredientTotalCost(ingredient)
+
+  return (
+    explicitAvailability !== false &&
+    totalCost !== null
+  )
+}
+
+// Obtiene los ingredientes guardados en la fotografía histórica.
+function getSnapshotIngredients(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') {
+    return []
+  }
+
+  const possibleArrays = [
+    snapshot.ingredients,
+    snapshot.ingredientCosts,
+    snapshot.items,
+    snapshot.consumption,
+  ]
+
+  return (
+    possibleArrays.find((value) => Array.isArray(value)) || []
+  )
+}
+
+/* =========================================================
    COSTES HISTÓRICOS DE LAS VENTAS
 ========================================================= */
 
@@ -152,7 +247,7 @@ function getSaleCost(sale) {
     }
   }
 
-  // Compatibilidad con las ventas antiguas que todavía
+  // Compatibilidad con ventas antiguas que todavía
   // no tienen fotografías de coste por producto.
   const consumption = sale.inventoryConsumption
 
@@ -167,13 +262,11 @@ function getSaleCost(sale) {
   let total = 0
 
   for (const item of consumption) {
-    const itemCost = Number(item.totalCost)
+    const itemCost = getIngredientTotalCost(item)
 
     if (
       item.costAvailable === false ||
-      item.totalCost === null ||
-      item.totalCost === undefined ||
-      !Number.isFinite(itemCost)
+      itemCost === null
     ) {
       return {
         available: false,
@@ -908,7 +1001,6 @@ function Profitability() {
     [filteredSales]
   )
 
-  // Diagnóstico de los productos vendidos y sus recetas actuales.
   const costDiagnostics = useMemo(
     () => getCurrentRecipeDiagnostics(confirmedSales),
     [confirmedSales]
@@ -954,9 +1046,8 @@ function Profitability() {
     const incompleteSales =
       confirmedSales.length - costedSales.length
 
-    // Los ingredientes se obtienen de las fotografías de coste
-    // por producto en las ventas nuevas. Para ventas antiguas,
-    // se utiliza inventoryConsumption.
+    // Distribución por ingrediente a partir de las fotografías
+    // históricas de cada producto vendido.
     const ingredientTotals = new Map()
 
     costedSales.forEach(({ sale }) => {
@@ -972,29 +1063,20 @@ function Profitability() {
 
       const ingredientEntries = hasSnapshots
         ? saleItems.flatMap((saleItem) =>
-            Array.isArray(
-              saleItem?.costSnapshot?.ingredients
-            )
-              ? saleItem.costSnapshot.ingredients
-              : []
+            getSnapshotIngredients(saleItem?.costSnapshot)
           )
         : Array.isArray(sale.inventoryConsumption)
           ? sale.inventoryConsumption
           : []
 
-      ingredientEntries.forEach((item) => {
-        const itemCost = Number(item.totalCost)
+      ingredientEntries.forEach((ingredient) => {
+        if (!isIngredientCostAvailable(ingredient)) return
 
-        const available =
-          item.costAvailable !== false &&
-          item.totalCost !== null &&
-          item.totalCost !== undefined &&
-          Number.isFinite(itemCost)
+        const itemCost = getIngredientTotalCost(ingredient)
 
-        if (!available) return
+        if (itemCost === null) return
 
-        const name =
-          item.name || 'Ingrediente sin nombre'
+        const name = getIngredientName(ingredient)
 
         const current = ingredientTotals.get(name) || 0
 
@@ -1014,8 +1096,6 @@ function Profitability() {
       }))
       .sort((a, b) => b.cost - a.cost)
 
-    // Mostramos los siete principales y agrupamos el resto
-    // para que el anillo represente el 100% de los costes.
     const mainIngredients = allIngredients.slice(0, 7)
     const otherIngredients = allIngredients.slice(7)
 
@@ -1065,9 +1145,6 @@ function Profitability() {
         label: item.date.slice(5).replace('-', '/'),
       }))
 
-    // Anillo principal: distribución del ingreso costeado.
-    // Si hay pérdida, se representa el coste cubierto por
-    // ingresos y el exceso de coste sobre esos ingresos.
     let incomeSegments = []
 
     if (costedRevenue > 0 && profit >= 0) {
@@ -1344,15 +1421,8 @@ function Profitability() {
               <div className="space-y-3">
                 {costDiagnostics.map((item, index) => {
                   const snapshot = item.snapshot
-
-                  const ingredients = Array.isArray(
-                    snapshot?.ingredients
-                  )
-                    ? snapshot.ingredients
-                    : []
-
-                  const complete =
-                    snapshot?.complete === true
+                  const ingredients = getSnapshotIngredients(snapshot)
+                  const complete = snapshot?.complete === true
 
                   return (
                     <div
@@ -1479,30 +1549,25 @@ function Profitability() {
                             {ingredients.map(
                               (ingredient, ingredientIndex) => {
                                 const quantity =
-                                  ingredient.totalQuantity ??
-                                  ingredient.quantity ??
-                                  ingredient.quantityPerUnit
+                                  getIngredientQuantity(ingredient)
+
+                                const unit =
+                                  getIngredientUnit(ingredient)
 
                                 const ingredientCost =
-                                  ingredient.totalCost
+                                  getIngredientTotalCost(ingredient)
 
                                 const ingredientAvailable =
-                                  ingredient.costAvailable !== false &&
-                                  ingredientCost !== null &&
-                                  ingredientCost !== undefined &&
-                                  Number.isFinite(
-                                    Number(ingredientCost)
-                                  )
+                                  isIngredientCostAvailable(ingredient)
 
                                 return (
                                   <div
-                                    key={`${ingredient.ingredientId || ingredient.name || 'ingredient'}-${ingredientIndex}`}
+                                    key={`${ingredient.ingredientId || getIngredientName(ingredient)}-${ingredientIndex}`}
                                     className="flex flex-col justify-between gap-1 rounded-lg bg-[#f8f7f3] px-3 py-2 sm:flex-row sm:items-center"
                                   >
                                     <div>
                                       <p className="text-xs font-semibold text-[#26332d]">
-                                        {ingredient.name ||
-                                          'Ingrediente sin nombre'}
+                                        {getIngredientName(ingredient)}
                                       </p>
 
                                       <p className="mt-1 text-[11px] text-gray-500">
@@ -1513,9 +1578,7 @@ function Profitability() {
                                         Cantidad: {formatDiagnosticValue(
                                           quantity
                                         )}
-                                        {ingredient.unit
-                                          ? ` ${ingredient.unit}`
-                                          : ''}
+                                        {unit ? ` ${unit}` : ''}
                                       </p>
                                     </div>
 

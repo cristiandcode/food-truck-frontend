@@ -1,6 +1,5 @@
 
 import { useMemo, useState } from 'react'
-
 import useCategories from '../hooks/useCategories'
 
 function formatPrice(price) {
@@ -13,6 +12,7 @@ function formatPrice(price) {
 const emptyForm = {
   name: '',
   price: '',
+  manualUnitCost: '',
   category: 'burgers',
   emoji: '🛍️',
   seniorDiscountEligible: false,
@@ -47,7 +47,7 @@ function Products({
   const [deletingCategoryId, setDeletingCategoryId] = useState(null)
   const [categoryToDelete, setCategoryToDelete] = useState(null)
 
-  // Estado para eliminar productos individualmente
+  // Estado para eliminar productos individualmente.
   const [productToDelete, setProductToDelete] = useState(null)
   const [isDeletingProduct, setIsDeletingProduct] = useState(false)
   const [productDeleteError, setProductDeleteError] = useState('')
@@ -106,6 +106,11 @@ function Products({
     setForm({
       name: product.name,
       price: String(product.price),
+      manualUnitCost:
+        product.manualUnitCost === null ||
+        product.manualUnitCost === undefined
+          ? ''
+          : String(product.manualUnitCost),
       category: product.category,
       emoji: product.emoji || '🛍️',
       seniorDiscountEligible:
@@ -189,8 +194,7 @@ function Products({
       // Primero se eliminan la categoría y sus productos en el servidor.
       await deleteCategory(category.id)
 
-      // Después actualizamos el catálogo local para que desaparezcan
-      // inmediatamente de Gestión de productos y del TPV.
+      // Después actualizamos el catálogo local.
       const updatedProducts = products.filter(
         (product) => product.category !== category.id
       )
@@ -201,8 +205,6 @@ function Products({
         setCategoryFilter('all')
       }
 
-      // Si se estaba editando un producto de esa categoría,
-      // cerramos el formulario porque ese producto ya no existe.
       const editingProductWasDeleted = assignedProducts.some(
         (product) => product.id === editingId
       )
@@ -255,7 +257,6 @@ function Products({
       // la eliminación pendiente para sincronizarla con MongoDB.
       onProductsChange(updatedProducts)
 
-      // Si se estaba editando ese producto, cerramos el formulario.
       if (editingId === productToDelete.id) {
         closeForm()
       }
@@ -276,6 +277,11 @@ function Products({
     const name = form.name.trim()
     const price = Number(form.price)
 
+    const manualUnitCost =
+      form.manualUnitCost.trim() === ''
+        ? null
+        : Number(form.manualUnitCost)
+
     if (!name) {
       setFormError('Ingresá el nombre del producto.')
       return
@@ -283,6 +289,16 @@ function Products({
 
     if (!Number.isFinite(price) || price <= 0) {
       setFormError('Ingresá un precio válido mayor que cero.')
+      return
+    }
+
+    if (
+      manualUnitCost !== null &&
+      (!Number.isFinite(manualUnitCost) || manualUnitCost < 0)
+    ) {
+      setFormError(
+        'Ingresá un coste válido igual o mayor que cero, o dejá el campo vacío.'
+      )
       return
     }
 
@@ -302,6 +318,10 @@ function Products({
               ...product,
               name,
               price: Number(price.toFixed(2)),
+              manualUnitCost:
+                manualUnitCost === null
+                  ? null
+                  : Number(manualUnitCost.toFixed(4)),
               category: form.category,
               emoji: form.emoji.trim() || '🛍️',
               seniorDiscountEligible:
@@ -312,8 +332,6 @@ function Products({
 
       onProductsChange(updatedProducts)
     } else {
-      // Utilizar el siguiente identificador calculado en App.jsx.
-      // El cálculo alternativo mantiene compatibilidad si no se recibe.
       const nextId =
         nextProductId ??
         (products.reduce(
@@ -326,6 +344,10 @@ function Products({
         id: nextId,
         name,
         price: Number(price.toFixed(2)),
+        manualUnitCost:
+          manualUnitCost === null
+            ? null
+            : Number(manualUnitCost.toFixed(4)),
         category: form.category,
         emoji: form.emoji.trim() || '🛍️',
         active: true,
@@ -602,6 +624,13 @@ function Products({
                             Admite descuento del 5 %
                           </span>
                         )}
+
+                        {product.manualUnitCost !== null &&
+                          product.manualUnitCost !== undefined && (
+                            <span className="inline-flex rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-800">
+                              Coste unitario: {formatPrice(product.manualUnitCost)}
+                            </span>
+                          )}
                       </div>
                     </div>
                   </div>
@@ -691,7 +720,7 @@ function Products({
 
               <div>
                 <label className="mb-2 block text-sm font-semibold">
-                  Precio (€)
+                  Precio de venta (€)
                 </label>
 
                 <input
@@ -707,6 +736,39 @@ function Products({
                   required
                   className="w-full rounded-xl border border-[#e8e4da] px-4 py-3 outline-none focus:border-[#c18b45]"
                 />
+              </div>
+
+              {/* Coste manual por unidad */}
+              <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4">
+                <label className="mb-2 block text-sm font-bold text-[#26332d]">
+                  Coste total por unidad (€)
+                </label>
+
+                <input
+                  type="number"
+                  value={form.manualUnitCost}
+                  onChange={(event) =>
+                    setForm({
+                      ...form,
+                      manualUnitCost: event.target.value,
+                    })
+                  }
+                  placeholder="Ej. 0.35"
+                  min="0"
+                  max="999999"
+                  step="0.0001"
+                  className="w-full rounded-xl border border-[#e8e4da] bg-white px-4 py-3 outline-none focus:border-[#c18b45]"
+                />
+
+                <p className="mt-2 text-xs leading-relaxed text-[#66685f]">
+                  Para productos sin receta, ingresá cuánto te cuesta una unidad
+                  completa, incluyendo envase y otros consumibles si corresponde.
+                </p>
+
+                <p className="mt-1 text-xs leading-relaxed text-[#66685f]">
+                  Si el producto tiene receta en Almacén, dejá este campo vacío:
+                  Rentabilidad deberá utilizar el coste calculado de la receta.
+                </p>
               </div>
 
               <div>

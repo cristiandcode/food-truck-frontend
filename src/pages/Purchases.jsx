@@ -1,7 +1,10 @@
+
 import { useEffect, useMemo, useState } from 'react'
 
 import {
   createRemotePurchase,
+  updateRemotePurchase,
+  deleteRemotePurchase,
   deleteAllPurchases,
   getRemotePurchases,
   syncPendingPurchases,
@@ -46,6 +49,20 @@ function getToday() {
   const year = now.getFullYear()
   const month = String(now.getMonth() + 1).padStart(2, '0')
   const day = String(now.getDate()).padStart(2, '0')
+
+  return `${year}-${month}-${day}`
+}
+
+function getDateInputValue(value) {
+  if (!value) return getToday()
+
+  const date = new Date(value)
+
+  if (Number.isNaN(date.getTime())) return getToday()
+
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
 
   return `${year}-${month}-${day}`
 }
@@ -129,16 +146,21 @@ export default function Purchases({
   const [invoiceNumber, setInvoiceNumber] = useState('')
   const [notes, setNotes] = useState('')
   const [items, setItems] = useState([createEmptyItem()])
+
   const [loading, setLoading] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [deletingHistory, setDeletingHistory] = useState(false)
+  const [deletingPurchaseId, setDeletingPurchaseId] = useState(null)
+
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   )
+
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [expandedPurchase, setExpandedPurchase] = useState(null)
+  const [editingPurchase, setEditingPurchase] = useState(null)
 
   const activeIngredients = useMemo(
     () => ingredients.filter((ingredient) => ingredient.id != null),
@@ -186,8 +208,61 @@ export default function Purchases({
     }
   }
 
+  function resetForm() {
+    setEditingPurchase(null)
+    setDate(getToday())
+    setSupplier('')
+    setInvoiceNumber('')
+    setNotes('')
+    setItems([createEmptyItem()])
+  }
+
+  function startEditingPurchase(purchase) {
+    if (loading || syncing || deletingHistory || deletingPurchaseId) {
+      return
+    }
+
+    setEditingPurchase(purchase)
+    setDate(getDateInputValue(purchase.date))
+    setSupplier(purchase.supplier || '')
+    setInvoiceNumber(purchase.invoiceNumber || '')
+    setNotes(purchase.notes || '')
+
+    setItems(
+      (purchase.items || []).map((item, index) => ({
+        id: `${Date.now()}-${index}-${Math.random()}`,
+        ingredientId: String(item.ingredientId ?? ''),
+        packagesCount: String(item.packagesCount ?? 1),
+        packageContent: String(item.packageContent ?? ''),
+        purchaseUnit: item.purchaseUnit || 'kg',
+        yieldPercentage: String(item.yieldPercentage ?? 100),
+        packagePrice: String(item.packagePrice ?? ''),
+        vatRate: String(item.vatRate ?? 10),
+        vatDeductible: Boolean(item.vatDeductible),
+      }))
+    )
+
+    setExpandedPurchase(
+      purchase.clientPurchaseId || purchase._id
+    )
+
+    setError('')
+    setNotice('Estás editando una compra existente.')
+
+    window.scrollTo({
+      top: 0,
+      behavior: 'smooth',
+    })
+  }
+
+  function cancelEditingPurchase() {
+    resetForm()
+    setError('')
+    setNotice('Edición cancelada. La compra original no se modificó.')
+  }
+
   async function handleSync() {
-    if (!isOnline || syncing || deletingHistory) return
+    if (!isOnline || syncing || deletingHistory || loading) return
 
     setSyncing(true)
     setError('')
@@ -225,6 +300,7 @@ export default function Purchases({
       loading ||
       syncing ||
       loadingHistory ||
+      deletingPurchaseId ||
       purchases.length === 0
     ) {
       return
@@ -251,6 +327,10 @@ export default function Purchases({
       setPurchases([])
       setExpandedPurchase(null)
 
+      if (editingPurchase) {
+        resetForm()
+      }
+
       setNotice(
         `Historial eliminado correctamente. Se borraron ${result.deletedCount} compra(s) de MongoDB y se limpió el historial local. Los costes y el inventario se conservaron.`
       )
@@ -260,6 +340,69 @@ export default function Purchases({
       )
     } finally {
       setDeletingHistory(false)
+    }
+  }
+
+  async function handleDeletePurchase(purchase) {
+    if (
+      !isOnline ||
+      loading ||
+      syncing ||
+      deletingHistory ||
+      deletingPurchaseId
+    ) {
+      return
+    }
+
+    const confirmed = window.confirm(
+      `¿Querés eliminar esta compra?\n\n` +
+      `Proveedor: ${purchase.supplier || 'Sin especificar'}\n` +
+      `Fecha: ${formatDate(purchase.date)}\n` +
+      `Total: ${formatMoney(purchase.totalGross)}\n\n` +
+      `Esta acción no se puede deshacer.`
+    )
+
+    if (!confirmed) return
+
+    const purchaseId =
+      purchase.clientPurchaseId || purchase._id
+
+    setDeletingPurchaseId(purchaseId)
+    setError('')
+    setNotice('')
+
+    try {
+      await deleteRemotePurchase(purchase)
+
+      setPurchases((current) =>
+        current.filter(
+          (item) =>
+            (item.clientPurchaseId || item._id) !== purchaseId
+        )
+      )
+
+      if (
+        editingPurchase &&
+        (editingPurchase.clientPurchaseId || editingPurchase._id) === purchaseId
+      ) {
+        resetForm()
+      }
+
+      setExpandedPurchase(null)
+
+      setNotice(
+        'La compra se eliminó correctamente. Los costes vigentes se actualizaron en el Almacén.'
+      )
+
+      if (typeof onPurchaseCreated === 'function') {
+        onPurchaseCreated()
+      }
+    } catch (err) {
+      setError(
+        err.message || 'No se pudo eliminar la compra.'
+      )
+    } finally {
+      setDeletingPurchaseId(null)
     }
   }
 
@@ -379,16 +522,25 @@ export default function Purchases({
     const deviceId =
       localStorage.getItem('lubinin_device_id') || 'unknown-device'
 
-    const clientPurchaseId =
-      `purchase-${deviceId}-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}`
+    const clientPurchaseId = editingPurchase
+      ? editingPurchase.clientPurchaseId
+      : `purchase-${deviceId}-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}`
+
+    if (!clientPurchaseId) {
+      setError('La compra que intentás editar no tiene un identificador válido.')
+      return
+    }
 
     const purchaseDate = new Date(
       `${date}T12:00:00`
     ).toISOString()
 
     const payload = {
+      ...(editingPurchase?._id
+        ? { _id: editingPurchase._id }
+        : {}),
       clientPurchaseId,
       date: purchaseDate,
       supplier: supplier.trim(),
@@ -419,21 +571,27 @@ export default function Purchases({
     setLoading(true)
 
     try {
-      const savedPurchase = await createRemotePurchase(payload)
+      const savedPurchase = editingPurchase
+        ? await updateRemotePurchase(payload)
+        : await createRemotePurchase(payload)
 
       const synced = isPurchaseSynced(savedPurchase)
 
-      setNotice(
-        synced
-          ? 'La compra se guardó y sincronizó correctamente.'
-          : 'La compra se guardó en este dispositivo. Quedó pendiente de sincronización.'
-      )
+      if (editingPurchase) {
+        setNotice(
+          synced
+            ? 'La compra se modificó y sincronizó correctamente.'
+            : 'Los cambios se guardaron en este dispositivo y están pendientes de sincronización.'
+        )
+      } else {
+        setNotice(
+          synced
+            ? 'La compra se guardó y sincronizó correctamente.'
+            : 'La compra se guardó en este dispositivo. Quedó pendiente de sincronización.'
+        )
+      }
 
-      setDate(getToday())
-      setSupplier('')
-      setInvoiceNumber('')
-      setNotes('')
-      setItems([createEmptyItem()])
+      resetForm()
 
       await loadPurchases()
 
@@ -442,7 +600,11 @@ export default function Purchases({
       }
     } catch (err) {
       setError(
-        err.message || 'No se pudo guardar la compra en este dispositivo.'
+        err.message || (
+          editingPurchase
+            ? 'No se pudo modificar la compra.'
+            : 'No se pudo guardar la compra en este dispositivo.'
+        )
       )
     } finally {
       setLoading(false)
@@ -507,8 +669,16 @@ export default function Purchases({
       >
         <div>
           <h3 className="text-lg font-semibold text-gray-800">
-            Nueva compra
+            {editingPurchase ? 'Editar compra' : 'Nueva compra'}
           </h3>
+
+          {editingPurchase && (
+            <p className="mt-1 text-sm font-medium text-blue-700">
+              Estás modificando una factura existente. Las ventas anteriores
+              conservarán sus costes históricos.
+            </p>
+          )}
+
           <p className="text-sm text-gray-500">
             Una compra puede incluir varios ingredientes de la misma factura.
             También podés registrarla sin Internet.
@@ -849,15 +1019,33 @@ export default function Purchases({
 
         <button
           type="submit"
-          disabled={loading || deletingHistory || activeIngredients.length === 0}
+          disabled={
+            loading ||
+            deletingHistory ||
+            syncing ||
+            activeIngredients.length === 0
+          }
           className="w-full rounded-lg bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading
-            ? 'Guardando compra...'
-            : isOnline
-              ? 'Registrar compra'
-              : 'Guardar compra sin conexión'}
+            ? 'Guardando...'
+            : editingPurchase
+              ? 'Guardar cambios'
+              : isOnline
+                ? 'Registrar compra'
+                : 'Guardar compra sin conexión'}
         </button>
+
+        {editingPurchase && (
+          <button
+            type="button"
+            onClick={cancelEditingPurchase}
+            disabled={loading}
+            className="w-full rounded-lg border border-gray-300 bg-white px-5 py-3 font-semibold text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Cancelar edición
+          </button>
+        )}
       </form>
 
       <div className="space-y-4">
@@ -870,7 +1058,13 @@ export default function Purchases({
             <button
               type="button"
               onClick={loadPurchases}
-              disabled={loadingHistory || deletingHistory || syncing}
+              disabled={
+                loadingHistory ||
+                deletingHistory ||
+                syncing ||
+                loading ||
+                deletingPurchaseId !== null
+              }
               className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {loadingHistory ? 'Actualizando...' : 'Actualizar'}
@@ -885,7 +1079,8 @@ export default function Purchases({
                 deletingHistory ||
                 loadingHistory ||
                 loading ||
-                syncing
+                syncing ||
+                deletingPurchaseId !== null
               }
               title={
                 !isOnline
@@ -901,9 +1096,9 @@ export default function Purchases({
 
         {!isOnline && purchases.length > 0 && (
           <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-            Para borrar el historial necesitás conexión a Internet.
-            Así podemos eliminar primero las compras de MongoDB y evitar
-            que vuelvan a aparecer al sincronizar.
+            Para editar o eliminar compras sincronizadas necesitás conexión
+            a Internet. Las operaciones deben confirmarse en MongoDB para
+            evitar que reaparezcan al sincronizar.
           </p>
         )}
 
@@ -925,6 +1120,9 @@ export default function Purchases({
                 expandedPurchase === purchaseKey
 
               const synced = isPurchaseSynced(purchase)
+
+              const isDeleting =
+                deletingPurchaseId === purchaseKey
 
               return (
                 <div
@@ -1019,6 +1217,48 @@ export default function Purchases({
                           {purchase.notes}
                         </p>
                       )}
+
+                      <div className="flex flex-wrap gap-2 border-t border-gray-200 pt-3">
+                        <button
+                          type="button"
+                          onClick={() => startEditingPurchase(purchase)}
+                          disabled={
+                            !isOnline ||
+                            loading ||
+                            syncing ||
+                            deletingHistory ||
+                            deletingPurchaseId !== null
+                          }
+                          title={
+                            !isOnline
+                              ? 'Necesitás conexión para editar una compra sincronizada'
+                              : 'Editar esta factura'
+                          }
+                          className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          Editar compra
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeletePurchase(purchase)}
+                          disabled={
+                            !isOnline ||
+                            loading ||
+                            syncing ||
+                            deletingHistory ||
+                            deletingPurchaseId !== null
+                          }
+                          title={
+                            !isOnline
+                              ? 'Necesitás conexión para eliminar una compra sincronizada'
+                              : 'Eliminar esta factura'
+                          }
+                          className="rounded-lg border border-red-300 bg-white px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isDeleting ? 'Eliminando...' : 'Eliminar compra'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

@@ -1,4 +1,3 @@
-
 const mongoose = require("mongoose");
 
 const productSchema = new mongoose.Schema(
@@ -28,6 +27,15 @@ const productSchema = new mongoose.Schema(
     price: {
       type: Number,
       required: true,
+      min: 0,
+    },
+
+    // Coste total manual por unidad para productos sin receta.
+    // Si el producto tiene receta, Rentabilidad debe priorizar
+    // el coste histórico calculado desde Almacén.
+    manualUnitCost: {
+      type: Number,
+      default: null,
       min: 0,
     },
 
