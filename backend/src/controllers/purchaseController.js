@@ -309,12 +309,10 @@ const createPurchase = async (req, res) => {
       }
 
       // Guardar una única revisión nueva si hubo cambios.
-      if (inventoryChanged) {
-        inventory.revision += 1;
-        inventory.markModified("ingredients");
-
-        await inventory.save({ session });
-      }
+    if (inventoryChanged) {
+      inventory.markModified("ingredients");
+      await inventory.save({ session });
+    }
 
       result = {
         duplicate: false,
