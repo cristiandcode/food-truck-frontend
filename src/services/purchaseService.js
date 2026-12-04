@@ -1,3 +1,4 @@
+
 import { authenticatedFetch } from './authService'
 import { getRemoteInventory } from './inventoryService'
 
@@ -26,8 +27,10 @@ const PURCHASE_COST_FIELDS = [
 let syncInProgress = false
 
 function isBrowser() {
-  return typeof window !== 'undefined' &&
+  return (
+    typeof window !== 'undefined' &&
     typeof window.localStorage !== 'undefined'
+  )
 }
 
 function readLocalPurchases() {
@@ -53,6 +56,10 @@ function saveLocalPurchases(purchases) {
     PURCHASES_STORAGE_KEY,
     JSON.stringify(purchases)
   )
+}
+
+function roundMoney(value) {
+  return Number(value.toFixed(2))
 }
 
 function calculateLocalTotals(purchase) {
@@ -114,10 +121,6 @@ function calculateLocalTotals(purchase) {
       items.reduce((sum, item) => sum + item.effectiveCost, 0)
     ),
   }
-}
-
-function roundMoney(value) {
-  return Number(value.toFixed(2))
 }
 
 // Convertir la respuesta del servidor a JSON de forma segura.
@@ -201,9 +204,8 @@ function mergeIngredientCosts(localIngredients, remoteIngredients) {
   })
 }
 
-// Refrescar los costes locales después de registrar una compra.
-// También actualiza los ingredientes del snapshot pendiente,
-// sin modificar recetas ni su revisión de sincronización.
+// Refrescar los costes locales después de registrar, editar o eliminar
+// una compra. No modifica recetas ni su revisión de sincronización.
 async function refreshLocalInventoryCosts() {
   if (!isBrowser()) return false
 
@@ -223,7 +225,6 @@ async function refreshLocalInventoryCosts() {
       return false
     }
 
-    // Actualizar inventario local.
     const savedLocal = localStorage.getItem(
       INVENTORY_INGREDIENTS_KEY
     )
@@ -267,8 +268,6 @@ async function refreshLocalInventoryCosts() {
       }
     }
 
-    // Actualizar también los ingredientes del snapshot pendiente.
-    // No se modifican recetas ni baseRevision.
     const savedPending = localStorage.getItem(
       PENDING_INVENTORY_KEY
     )
@@ -299,7 +298,6 @@ async function refreshLocalInventoryCosts() {
       }
     }
 
-    // Avisar a la aplicación para que actualice sus datos en memoria.
     window.dispatchEvent(
       new Event('lubinin:inventory-costs-updated')
     )
@@ -310,9 +308,8 @@ async function refreshLocalInventoryCosts() {
 
     return true
   } catch (error) {
-    // La compra puede estar registrada aunque falle esta consulta.
     console.warn(
-      'La compra se sincronizó, pero no se pudieron actualizar los costes locales:',
+      'La compra se guardó, pero no se pudieron actualizar los costes locales:',
       error.message
     )
 
@@ -320,7 +317,38 @@ async function refreshLocalInventoryCosts() {
   }
 }
 
-// Envía una compra a MongoDB.
+function isOnline() {
+  return (
+    typeof navigator === 'undefined' ||
+    navigator.onLine
+  )
+}
+
+function isPurchaseSynced(purchase) {
+  return (
+    purchase?.localSyncStatus === 'synced' ||
+    Boolean(
+      purchase?._id &&
+      purchase?._id !== purchase?.clientPurchaseId
+    )
+  )
+}
+
+function getMongoPurchaseId(purchase) {
+  if (!isPurchaseSynced(purchase)) return null
+
+  return purchase?._id || null
+}
+
+function ensureNoSyncInProgress() {
+  if (syncInProgress) {
+    throw new Error(
+      'Hay una sincronización de compras en curso. Esperá unos segundos e intentá nuevamente.'
+    )
+  }
+}
+
+// Envía una compra nueva a MongoDB.
 async function sendPurchaseToServer(purchase) {
   const response = await authenticatedFetch(
     `${API_URL}/api/purchases`,
@@ -360,7 +388,6 @@ export async function createRemotePurchase(purchase) {
       item.clientPurchaseId === purchase.clientPurchaseId
   )
 
-  // Evitar guardar dos veces la misma compra en el dispositivo.
   if (existing) {
     return existing
   }
@@ -375,13 +402,11 @@ export async function createRemotePurchase(purchase) {
     localCreatedAt: new Date().toISOString(),
   }
 
-  // Primero se guarda en el dispositivo.
   saveLocalPurchases([
     localPurchase,
     ...localPurchases,
   ])
 
-  // Después se intenta sincronizar.
   await syncPendingPurchases()
 
   const updatedPurchases = readLocalPurchases()
@@ -394,7 +419,222 @@ export async function createRemotePurchase(purchase) {
   )
 }
 
-// Sincronizar las compras pendientes con MongoDB.
+// ======================================================
+// EDITAR UNA COMPRA
+// ======================================================
+
+export async function updateRemotePurchase(purchase, changes) {
+  if (!purchase?.clientPurchaseId) {
+    throw new Error(
+      'No se puede editar una compra sin identificador.'
+    )
+  }
+
+  ensureNoSyncInProgress()
+
+  const localPurchases = readLocalPurchases()
+
+  const localIndex = localPurchases.findIndex(
+    (item) =>
+      item.clientPurchaseId === purchase.clientPurchaseId
+  )
+
+  if (localIndex === -1) {
+    throw new Error(
+      'No se encontró la compra en el historial de este dispositivo.'
+    )
+  }
+
+  const updatedData = {
+    ...localPurchases[localIndex],
+    ...changes,
+  }
+
+  const totals = calculateLocalTotals(updatedData)
+
+  const updatedLocalPurchase = {
+    ...updatedData,
+    ...totals,
+  }
+
+  // Si todavía no llegó a MongoDB, basta con actualizar
+  // el registro local. Se enviará con los datos corregidos.
+  if (!isPurchaseSynced(localPurchases[localIndex])) {
+    localPurchases[localIndex] = {
+      ...updatedLocalPurchase,
+      localSyncStatus: 'pending',
+    }
+
+    saveLocalPurchases(localPurchases)
+
+    return localPurchases[localIndex]
+  }
+
+  if (!isOnline()) {
+    throw new Error(
+      'Necesitás conexión a Internet para editar una compra ya sincronizada.'
+    )
+  }
+
+  const mongoId = getMongoPurchaseId(
+    localPurchases[localIndex]
+  )
+
+  if (!mongoId) {
+    throw new Error(
+      'No se pudo identificar la compra en MongoDB.'
+    )
+  }
+
+  const response = await authenticatedFetch(
+    `${API_URL}/api/purchases/${encodeURIComponent(mongoId)}`,
+    {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        date: updatedData.date,
+        supplier: updatedData.supplier,
+        invoiceNumber: updatedData.invoiceNumber,
+        notes: updatedData.notes,
+        items: updatedData.items,
+      }),
+    }
+  )
+
+  const data = await readJsonResponse(
+    response,
+    'editar la compra'
+  )
+
+  const serverPurchase = data.purchase
+
+  if (!serverPurchase?._id) {
+    throw new Error(
+      'El servidor no devolvió la compra actualizada.'
+    )
+  }
+
+  const finalPurchase = {
+    ...updatedLocalPurchase,
+    ...serverPurchase,
+    clientPurchaseId: updatedData.clientPurchaseId,
+    localSyncStatus: 'synced',
+    syncedAt: new Date().toISOString(),
+  }
+
+  const latestPurchases = readLocalPurchases()
+  const latestIndex = latestPurchases.findIndex(
+    (item) =>
+      item.clientPurchaseId === updatedData.clientPurchaseId
+  )
+
+  if (latestIndex !== -1) {
+    latestPurchases[latestIndex] = finalPurchase
+  } else {
+    latestPurchases.unshift(finalPurchase)
+  }
+
+  saveLocalPurchases(latestPurchases)
+
+  await refreshLocalInventoryCosts()
+
+  return finalPurchase
+}
+
+// ======================================================
+// ELIMINAR UNA COMPRA
+// ======================================================
+
+export async function deleteRemotePurchase(purchase) {
+  if (!purchase?.clientPurchaseId) {
+    throw new Error(
+      'No se puede eliminar una compra sin identificador.'
+    )
+  }
+
+  ensureNoSyncInProgress()
+
+  const localPurchases = readLocalPurchases()
+
+  const localIndex = localPurchases.findIndex(
+    (item) =>
+      item.clientPurchaseId === purchase.clientPurchaseId
+  )
+
+  if (localIndex === -1) {
+    throw new Error(
+      'No se encontró la compra en el historial de este dispositivo.'
+    )
+  }
+
+  const localPurchase = localPurchases[localIndex]
+
+  // Una compra pendiente nunca se ha registrado en MongoDB.
+  // Se elimina solamente del dispositivo.
+  if (!isPurchaseSynced(localPurchase)) {
+    const remainingPurchases = localPurchases.filter(
+      (item) =>
+        item.clientPurchaseId !== localPurchase.clientPurchaseId
+    )
+
+    saveLocalPurchases(remainingPurchases)
+
+    return {
+      deletedCount: 1,
+      localOnly: true,
+      message: 'Compra pendiente eliminada del dispositivo.',
+    }
+  }
+
+  if (!isOnline()) {
+    throw new Error(
+      'Necesitás conexión a Internet para eliminar una compra ya sincronizada.'
+    )
+  }
+
+  const mongoId = getMongoPurchaseId(localPurchase)
+
+  if (!mongoId) {
+    throw new Error(
+      'No se pudo identificar la compra en MongoDB.'
+    )
+  }
+
+  const response = await authenticatedFetch(
+    `${API_URL}/api/purchases/${encodeURIComponent(mongoId)}`,
+    {
+      method: 'DELETE',
+    }
+  )
+
+  const data = await readJsonResponse(
+    response,
+    'eliminar la compra'
+  )
+
+  // Solo borrar localmente después de confirmar el borrado remoto.
+  const remainingPurchases = readLocalPurchases().filter(
+    (item) =>
+      item.clientPurchaseId !== localPurchase.clientPurchaseId
+  )
+
+  saveLocalPurchases(remainingPurchases)
+
+  await refreshLocalInventoryCosts()
+
+  return {
+    deletedCount: Number(data.deletedCount) || 1,
+    localOnly: false,
+    message: data.message || 'Compra eliminada correctamente.',
+  }
+}
+
+// ======================================================
+// SINCRONIZAR COMPRAS PENDIENTES
+// ======================================================
+
 export async function syncPendingPurchases() {
   if (!isBrowser() || syncInProgress) {
     return {
@@ -405,7 +645,7 @@ export async function syncPendingPurchases() {
     }
   }
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isOnline()) {
     return {
       synced: 0,
       pending: readLocalPurchases().filter(
@@ -419,9 +659,7 @@ export async function syncPendingPurchases() {
   let synced = 0
 
   try {
-    let purchases = readLocalPurchases()
-
-    const pendingPurchases = purchases.filter(
+    const pendingPurchases = readLocalPurchases().filter(
       (item) => item.localSyncStatus !== 'synced'
     )
 
@@ -432,7 +670,7 @@ export async function syncPendingPurchases() {
         const serverPurchase =
           responseData.purchase || responseData
 
-        purchases = readLocalPurchases().map((item) => {
+        const purchases = readLocalPurchases().map((item) => {
           if (
             item.clientPurchaseId !== purchase.clientPurchaseId
           ) {
@@ -455,22 +693,17 @@ export async function syncPendingPurchases() {
         saveLocalPurchases(purchases)
         synced += 1
       } catch (error) {
-        // La compra permanece guardada y pendiente.
         console.warn(
           'La compra queda pendiente de sincronización:',
           purchase.clientPurchaseId,
           error.message
         )
 
-        // Detener ante errores de autenticación o errores 4xx.
         if (
           error.status === 401 ||
-          error.status === 403
+          error.status === 403 ||
+          (error.status >= 400 && error.status < 500)
         ) {
-          break
-        }
-
-        if (error.status && error.status >= 400 && error.status < 500) {
           break
         }
       }
@@ -479,8 +712,6 @@ export async function syncPendingPurchases() {
     syncInProgress = false
   }
 
-  // Si al menos una compra se registró o se reconoció
-  // como duplicada por el servidor, consultar el inventario actualizado.
   if (synced > 0) {
     await refreshLocalInventoryCosts()
   }
@@ -495,7 +726,10 @@ export async function syncPendingPurchases() {
   }
 }
 
-// Consultar MongoDB y combinar el resultado con el historial local.
+// ======================================================
+// CONSULTAR HISTORIAL
+// ======================================================
+
 export async function getRemotePurchases() {
   const localPurchases = readLocalPurchases()
 
@@ -519,7 +753,6 @@ export async function getRemotePurchases() {
         .map((item) => [item.clientPurchaseId, item])
     )
 
-    // Si MongoDB ya tiene una compra, marcarla como sincronizada.
     const updatedLocal = localPurchases.map((local) => {
       const remote = remoteByClientId.get(
         local.clientPurchaseId
@@ -538,7 +771,6 @@ export async function getRemotePurchases() {
       }
     })
 
-    // Conservar también las compras que todavía no llegaron al servidor.
     const merged = [
       ...updatedLocal,
       ...Array.from(remoteByClientId.values()).map((item) => ({
@@ -568,25 +800,24 @@ export async function getRemotePurchases() {
   }
 }
 
-// Borrar todo el historial de compras.
-// Primero elimina en MongoDB y solo después limpia el almacenamiento local.
-// No modifica los datos del inventario ni los costes de los ingredientes.
+// ======================================================
+// ELIMINAR TODO EL HISTORIAL
+// ======================================================
+
 export async function deleteAllPurchases() {
   if (!isBrowser()) {
-    throw new Error('Esta operación solo está disponible en el navegador.')
+    throw new Error(
+      'Esta operación solo está disponible en el navegador.'
+    )
   }
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+  if (!isOnline()) {
     throw new Error(
       'Necesitás conexión a Internet para borrar el historial de compras.'
     )
   }
 
-  if (syncInProgress) {
-    throw new Error(
-      'Hay una sincronización de compras en curso. Esperá unos segundos e intentá nuevamente.'
-    )
-  }
+  ensureNoSyncInProgress()
 
   const response = await authenticatedFetch(
     `${API_URL}/api/purchases`,
@@ -600,8 +831,6 @@ export async function deleteAllPurchases() {
     'eliminar el historial de compras'
   )
 
-  // La limpieza local ocurre únicamente después de confirmar
-  // que MongoDB aceptó y completó la operación.
   localStorage.removeItem(PURCHASES_STORAGE_KEY)
 
   return {
