@@ -30,7 +30,7 @@ import {
 const PRODUCTS_STORAGE_KEY = 'lubinin_products'
 const INVENTORY_INGREDIENTS_KEY = 'lubinin_inventory_ingredients'
 
-// Normalizar productos para mantener una estructura consistente
+// Normalizar productos para mantener una estructura consistente.
 function normalizeProduct(product) {
   return {
     ...product,
@@ -46,7 +46,7 @@ function normalizeProduct(product) {
   }
 }
 
-// Recuperar catálogo local
+// Recuperar catálogo local.
 function getSavedProducts() {
   try {
     const savedProducts = localStorage.getItem(
@@ -74,7 +74,7 @@ function getSavedProducts() {
   }
 }
 
-// Recuperar ingredientes guardados localmente en Almacén
+// Recuperar ingredientes guardados localmente en Almacén.
 function getSavedIngredients() {
   try {
     const savedIngredients = localStorage.getItem(
@@ -106,7 +106,7 @@ function getSavedIngredients() {
   }
 }
 
-// Comprobar si un producto sufrió modificaciones
+// Comprobar si un producto sufrió modificaciones.
 function hasProductChanges(previousProduct, product) {
   return (
     previousProduct.name !== product.name ||
@@ -123,15 +123,19 @@ function App() {
   const [activePage, setActivePage] = useState('pos')
   const [products, setProducts] = useState(getSavedProducts)
 
-  // Comprobar si existe un token guardado
+  // Ingredientes de Almacén mantenidos en estado React.
+  const [inventoryIngredients, setInventoryIngredients] =
+    useState(getSavedIngredients)
+
+  // Comprobar si existe un token guardado.
   const [isAuthenticated, setIsAuthenticated] = useState(false)
 
-  // Estado de la pantalla de acceso
+  // Estado de la pantalla de acceso.
   const [pin, setPin] = useState('')
   const [loginError, setLoginError] = useState('')
   const [isLoggingIn, setIsLoggingIn] = useState(false)
 
-  // Estado de seguridad para las actualizaciones
+  // Estado de seguridad para las actualizaciones.
   const [canApplyUpdate, setCanApplyUpdate] = useState(false)
 
   const isSyncingSales = useRef(false)
@@ -141,7 +145,7 @@ function App() {
   const swRegistration = useRef(null)
   const isApplyingUpdate = useRef(false)
 
-  // Registrar el Service Worker y detectar actualizaciones
+  // Registrar el Service Worker y detectar actualizaciones.
   const {
     needRefresh: [needRefresh],
     updateServiceWorker,
@@ -153,7 +157,7 @@ function App() {
     },
   })
 
-  // Comprobar periódicamente si hay una nueva versión
+  // Comprobar periódicamente si hay una nueva versión.
   useEffect(() => {
     const updateCheck = window.setInterval(() => {
       if (swRegistration.current && navigator.onLine) {
@@ -171,7 +175,7 @@ function App() {
     }
   }, [])
 
-  // Actualizar solamente cuando POS confirma que está libre
+  // Actualizar solamente cuando POS confirma que está libre.
   useEffect(() => {
     if (
       !needRefresh ||
@@ -201,12 +205,33 @@ function App() {
     updateServiceWorker,
   ])
 
-  // Recibir información de seguridad desde POS
+  // Recibir información de seguridad desde POS.
   const handleUpdateSafetyChange = useCallback((isSafe) => {
     setCanApplyUpdate(isSafe)
   }, [])
 
-  // Detectar cuando el backend informa que la sesión caducó
+  // Actualizar los ingredientes desde localStorage.
+  const refreshInventoryIngredients = useCallback(() => {
+    setInventoryIngredients(getSavedIngredients())
+  }, [])
+
+  // Escuchar las actualizaciones de costes realizadas
+  // después de sincronizar una compra con MongoDB.
+  useEffect(() => {
+    window.addEventListener(
+      'lubinin:inventory-costs-updated',
+      refreshInventoryIngredients
+    )
+
+    return () => {
+      window.removeEventListener(
+        'lubinin:inventory-costs-updated',
+        refreshInventoryIngredients
+      )
+    }
+  }, [refreshInventoryIngredients])
+
+  // Detectar cuando el backend informa que la sesión caducó.
   useEffect(() => {
     const handleSessionExpired = () => {
       logout()
@@ -230,7 +255,17 @@ function App() {
     }
   }, [])
 
-  // Ingresar mediante PIN
+  // Navegación entre pantallas.
+  // Al entrar en Compras, volver a leer los ingredientes locales.
+  const handleNavigate = useCallback((page) => {
+    if (page === 'purchases') {
+      setInventoryIngredients(getSavedIngredients())
+    }
+
+    setActivePage(page)
+  }, [])
+
+  // Ingresar mediante PIN.
   const handleLogin = async (event) => {
     event.preventDefault()
 
@@ -259,7 +294,7 @@ function App() {
     }
   }
 
-  // Bloquear manualmente el TPV
+  // Bloquear manualmente el TPV.
   const handleLogout = () => {
     // Bloquear la aplicación sin eliminar el token del servidor.
     // Así se podrá sincronizar al recuperar Internet.
@@ -268,7 +303,7 @@ function App() {
     setIsAuthenticated(false)
   }
 
-  // Guardar catálogo localmente
+  // Guardar catálogo localmente.
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -283,7 +318,7 @@ function App() {
     }
   }, [products])
 
-  // Sincronizar productos pendientes con MongoDB
+  // Sincronizar productos pendientes con MongoDB.
   const syncPendingProducts = async (productsToSync) => {
     if (
       !isAuthenticated ||
@@ -310,7 +345,7 @@ function App() {
 
       const remoteProducts = await getRemoteProducts()
 
-      // Primero procesar las eliminaciones pendientes
+      // Primero procesar las eliminaciones pendientes.
       const productsToDelete = pendingProducts.filter(
         (product) => product.pendingDelete
       )
@@ -322,7 +357,7 @@ function App() {
           `Producto eliminado de MongoDB: ${product.name}`
         )
 
-        // Conservar el registro local, pero marcarlo como sincronizado
+        // Conservar el registro local, pero marcarlo como sincronizado.
         setProducts((currentProducts) =>
           currentProducts.map((currentProduct) => {
             if (
@@ -343,7 +378,7 @@ function App() {
         )
       }
 
-      // Después procesar las altas y modificaciones pendientes
+      // Después procesar las altas y modificaciones pendientes.
       const productsToUpdate = pendingProducts.filter(
         (product) => !product.pendingDelete && !product.deleted
       )
@@ -375,7 +410,7 @@ function App() {
         )
 
         // Marcar como sincronizado solo si no cambió
-        // mientras se estaba realizando la petición
+        // mientras se estaba realizando la petición.
         setProducts((currentProducts) =>
           currentProducts.map((currentProduct) => {
             if (
@@ -412,8 +447,8 @@ function App() {
     }
   }
 
-  // Cargar productos desde MongoDB o migrar catálogo local
-  // Esta operación solo se ejecuta después de ingresar con PIN
+  // Cargar productos desde MongoDB o migrar catálogo local.
+  // Esta operación solo se ejecuta después de ingresar con PIN.
   useEffect(() => {
     if (!isAuthenticated) {
       productsLoadPromise.current = null
@@ -439,7 +474,7 @@ function App() {
 
         const localProducts = getSavedProducts()
 
-        // Conservar siempre los registros de productos eliminados
+        // Conservar siempre los registros de productos eliminados.
         const deletedLocalProducts = localProducts.filter(
           (product) => product.deleted
         )
@@ -448,7 +483,7 @@ function App() {
           const normalizedRemoteProducts =
             remoteProducts.map(normalizeProduct)
 
-          // Conservar los cambios locales pendientes
+          // Conservar los cambios locales pendientes.
           const pendingLocalProducts = localProducts.filter(
             (product) => product.pendingSync && !product.deleted
           )
@@ -478,7 +513,7 @@ function App() {
         }
 
         // Si MongoDB está vacío, recuperar catálogo local
-        // y migrar únicamente los productos no eliminados
+        // y migrar únicamente los productos no eliminados.
         const productsToMigrate = localProducts.filter(
           (product) => !product.deleted
         )
@@ -525,7 +560,7 @@ function App() {
           `Migración finalizada: ${productsToMigrate.length} productos.`
         )
 
-        // Procesar también posibles eliminaciones pendientes
+        // Procesar también posibles eliminaciones pendientes.
         await syncPendingProducts([
           ...productsToMigrate.map((product) => ({
             ...product,
@@ -546,7 +581,7 @@ function App() {
     }
   }, [isAuthenticated])
 
-  // Guardar cambios del catálogo y detectar productos eliminados
+  // Guardar cambios del catálogo y detectar productos eliminados.
   const handleProductsChange = (updatedProducts) => {
     const previousProducts = products
 
@@ -576,7 +611,7 @@ function App() {
     )
 
     // Identificar productos que estaban en el catálogo
-    // y ya no aparecen en la lista recibida
+    // y ya no aparecen en la lista recibida.
     const updatedProductIds = new Set(
       normalizedUpdatedProducts.map(
         (product) => product.clientProductId
@@ -598,7 +633,7 @@ function App() {
         pendingSync: false,
       }))
 
-    // Mantener los registros eliminados anteriores
+    // Mantener los registros eliminados anteriores.
     const existingDeletedProducts = previousProducts.filter(
       (product) => product.deleted
     )
@@ -624,7 +659,7 @@ function App() {
   }
 
   // Sincronizar ventas y productos al iniciar
-  // y al recuperar Internet, siempre con sesión autorizada
+  // y al recuperar Internet, siempre con sesión autorizada.
   useEffect(() => {
     if (!isAuthenticated) {
       return
@@ -641,7 +676,7 @@ function App() {
         return
       }
 
-      // Sincronizar ventas pendientes
+      // Sincronizar ventas pendientes.
       if (!isSyncingSales.current) {
         isSyncingSales.current = true
 
@@ -664,7 +699,7 @@ function App() {
         }
       }
 
-      // Sincronizar productos pendientes
+      // Sincronizar productos pendientes.
       if (mounted && isAuthenticated) {
         const localProducts = getSavedProducts()
         await syncPendingProducts(localProducts)
@@ -683,7 +718,7 @@ function App() {
 
     window.addEventListener('online', handleOnline)
 
-    // Reintento periódico mientras haya pendientes
+    // Reintento periódico mientras haya pendientes.
     const retryInterval = setInterval(handleSync, 60000)
 
     return () => {
@@ -693,15 +728,13 @@ function App() {
     }
   }, [isAuthenticated])
 
-  // Productos visibles: los eliminados no aparecen en el TPV ni en el catálogo
+  // Productos visibles: los eliminados no aparecen en el TPV ni en el catálogo.
   const visibleProducts = products.filter(
     (product) => !product.deleted
   )
 
-  // Recuperar ingredientes locales para Compras y costes
-  const inventoryIngredients = getSavedIngredients()
-
-  // Mantener identificadores únicos aunque se elimine el producto con ID más alto
+  // Mantener identificadores únicos aunque se elimine
+  // el producto con ID más alto.
   const nextProductId =
     products.reduce(
       (maximum, product) =>
@@ -709,7 +742,7 @@ function App() {
       0
     ) + 1
 
-  // Pantalla de acceso
+  // Pantalla de acceso.
   if (!isAuthenticated) {
     return (
       <div className="min-h-screen bg-[#f5f3ee] text-[#26332d] flex items-center justify-center px-4">
@@ -778,7 +811,7 @@ function App() {
     )
   }
 
-  // Aplicación principal
+  // Aplicación principal.
   return (
     <div className="min-h-screen bg-[#f5f3ee] text-[#26332d]">
       <div className="flex justify-end px-4 pt-3">
@@ -794,7 +827,7 @@ function App() {
 
       <Topbar
         activePage={activePage}
-        onNavigate={setActivePage}
+        onNavigate={handleNavigate}
       />
 
       {activePage === 'pos' && (
