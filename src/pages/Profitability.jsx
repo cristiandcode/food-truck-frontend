@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getRemoteSales } from '../services/salesService'
 
 const SALES_STORAGE_KEY = 'lubinin_sales'
+const RECIPES_STORAGE_KEY = 'lubinin_inventory_recipes'
 
 const money = (value) =>
   new Intl.NumberFormat('es-ES', {
@@ -98,13 +99,68 @@ function isCancelled(sale) {
   )
 }
 
+/* =========================================================
+   COSTES HISTÓRICOS DE LAS VENTAS
+========================================================= */
+
 function getSaleCost(sale) {
+  const saleItems = Array.isArray(sale.items)
+    ? sale.items
+    : []
+
+  const hasProductSnapshots = saleItems.some(
+    (item) =>
+      item?.costSnapshot &&
+      typeof item.costSnapshot === 'object'
+  )
+
+  // Las ventas nuevas utilizan el coste histórico guardado
+  // individualmente en cada producto vendido.
+  if (hasProductSnapshots) {
+    if (
+      saleItems.length === 0 ||
+      saleItems.some((item) => {
+        const snapshot = item?.costSnapshot
+
+        return (
+          !snapshot ||
+          typeof snapshot !== 'object' ||
+          snapshot.complete !== true ||
+          snapshot.totalCost === null ||
+          snapshot.totalCost === undefined ||
+          !Number.isFinite(Number(snapshot.totalCost))
+        )
+      })
+    ) {
+      return {
+        available: false,
+        total: null,
+        source: 'productSnapshots',
+      }
+    }
+
+    const total = saleItems.reduce(
+      (sum, item) =>
+        sum + Number(item.costSnapshot.totalCost),
+      0
+    )
+
+    return {
+      available: true,
+      total: roundMoney(total),
+      source: 'productSnapshots',
+    }
+  }
+
+  // Compatibilidad con las ventas antiguas que todavía
+  // no tienen fotografías de coste por producto.
   const consumption = sale.inventoryConsumption
 
   if (!Array.isArray(consumption) || consumption.length === 0) {
     return {
       available: false,
       total: null,
+      source: 'inventoryConsumption',
     }
   }
 
@@ -122,6 +178,7 @@ function getSaleCost(sale) {
       return {
         available: false,
         total: null,
+        source: 'inventoryConsumption',
       }
     }
 
@@ -131,6 +188,7 @@ function getSaleCost(sale) {
   return {
     available: true,
     total: roundMoney(total),
+    source: 'inventoryConsumption',
   }
 }
 
@@ -149,6 +207,116 @@ function getSyncLabel(sale) {
 
   return 'Pendiente de sincronización'
 }
+
+/* =========================================================
+   DIAGNÓSTICO DE RECETAS Y COSTES POR PRODUCTO
+========================================================= */
+
+function getCurrentRecipes() {
+  try {
+    const raw = localStorage.getItem(RECIPES_STORAGE_KEY)
+
+    if (!raw) return {}
+
+    const parsed = JSON.parse(raw)
+
+    return parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed)
+      ? parsed
+      : {}
+  } catch (error) {
+    console.error(
+      'Error leyendo las recetas para el diagnóstico:',
+      error
+    )
+
+    return {}
+  }
+}
+
+function getCurrentRecipeDiagnostics(sales) {
+  const recipes = getCurrentRecipes()
+
+  return sales.flatMap((sale) => {
+    const items = Array.isArray(sale.items)
+      ? sale.items
+      : []
+
+    return items.map((item) => {
+      const snapshot = item?.costSnapshot || null
+
+      const keys = [
+        item?.id,
+        item?.clientProductId,
+      ]
+        .filter(
+          (key) =>
+            key !== null &&
+            key !== undefined &&
+            String(key).trim() !== ''
+        )
+        .map(String)
+
+      const matchedKey = keys.find(
+        (key) => Array.isArray(recipes[key])
+      )
+
+      const recipe = matchedKey
+        ? recipes[matchedKey]
+        : null
+
+      return {
+        saleNumber:
+          sale.saleNumber || sale.id || '—',
+        productName:
+          item?.name || 'Producto sin nombre',
+        productId:
+          item?.id || '—',
+        clientProductId:
+          item?.clientProductId || '—',
+        snapshot,
+        recipeFound: Boolean(
+          recipe && recipe.length > 0
+        ),
+        recipeKey: matchedKey || null,
+        recipeCount: Array.isArray(recipe)
+          ? recipe.length
+          : 0,
+        recipe,
+        checkedKeys: keys,
+      }
+    })
+  })
+}
+
+function formatDiagnosticValue(value) {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ''
+  ) {
+    return '—'
+  }
+
+  return String(value)
+}
+
+function formatDiagnosticMoney(value) {
+  if (
+    value === null ||
+    value === undefined ||
+    !Number.isFinite(Number(value))
+  ) {
+    return 'Sin coste'
+  }
+
+  return money(value)
+}
+
+/* =========================================================
+   FECHAS Y PERÍODOS
+========================================================= */
 
 function getDateRange(period, customFrom, customTo) {
   const today = getLocalDate(new Date())
@@ -204,6 +372,10 @@ function getPeriodLabel(period) {
 
   return labels[period] || 'Período'
 }
+
+/* =========================================================
+   TARJETAS DE INDICADORES
+========================================================= */
 
 function MetricCard({ title, value, description, icon }) {
   return (
@@ -736,6 +908,12 @@ function Profitability() {
     [filteredSales]
   )
 
+  // Diagnóstico de los productos vendidos y sus recetas actuales.
+  const costDiagnostics = useMemo(
+    () => getCurrentRecipeDiagnostics(confirmedSales),
+    [confirmedSales]
+  )
+
   const analysis = useMemo(() => {
     const costedSales = confirmedSales
       .map((sale) => ({
@@ -776,16 +954,53 @@ function Profitability() {
     const incompleteSales =
       confirmedSales.length - costedSales.length
 
+    // Los ingredientes se obtienen de las fotografías de coste
+    // por producto en las ventas nuevas. Para ventas antiguas,
+    // se utiliza inventoryConsumption.
     const ingredientTotals = new Map()
 
     costedSales.forEach(({ sale }) => {
-      sale.inventoryConsumption.forEach((item) => {
-        const name = item.name || 'Ingrediente sin nombre'
+      const saleItems = Array.isArray(sale.items)
+        ? sale.items
+        : []
+
+      const hasSnapshots = saleItems.some(
+        (item) =>
+          item?.costSnapshot &&
+          typeof item.costSnapshot === 'object'
+      )
+
+      const ingredientEntries = hasSnapshots
+        ? saleItems.flatMap((saleItem) =>
+            Array.isArray(
+              saleItem?.costSnapshot?.ingredients
+            )
+              ? saleItem.costSnapshot.ingredients
+              : []
+          )
+        : Array.isArray(sale.inventoryConsumption)
+          ? sale.inventoryConsumption
+          : []
+
+      ingredientEntries.forEach((item) => {
+        const itemCost = Number(item.totalCost)
+
+        const available =
+          item.costAvailable !== false &&
+          item.totalCost !== null &&
+          item.totalCost !== undefined &&
+          Number.isFinite(itemCost)
+
+        if (!available) return
+
+        const name =
+          item.name || 'Ingrediente sin nombre'
+
         const current = ingredientTotals.get(name) || 0
 
         ingredientTotals.set(
           name,
-          current + Number(item.totalCost)
+          current + itemCost
         )
       })
     })
@@ -1109,7 +1324,236 @@ function Profitability() {
             )}
           </section>
 
-          {/* Nuevos gráficos de anillo */}
+          {/* Diagnóstico de costes por producto */}
+          <section className="mb-6 rounded-2xl border border-[#e8e4da] bg-white p-5 shadow-sm">
+            <div className="mb-4">
+              <h3 className="font-bold text-[#26332d]">
+                Diagnóstico de costes por producto
+              </h3>
+
+              <p className="mt-1 text-xs leading-relaxed text-gray-500">
+                Comprueba los costes históricos guardados en cada venta y los compara con las recetas actuales de Almacén. Las recetas actuales no modifican las ventas históricas.
+              </p>
+            </div>
+
+            {costDiagnostics.length === 0 ? (
+              <div className="rounded-xl bg-[#f5f3ee] p-4 text-sm text-gray-500">
+                No hay productos de ventas confirmadas en este período para diagnosticar.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {costDiagnostics.map((item, index) => {
+                  const snapshot = item.snapshot
+
+                  const ingredients = Array.isArray(
+                    snapshot?.ingredients
+                  )
+                    ? snapshot.ingredients
+                    : []
+
+                  const complete =
+                    snapshot?.complete === true
+
+                  return (
+                    <div
+                      key={`${item.saleNumber}-${item.productId}-${index}`}
+                      className="rounded-xl border border-[#eeeae2] p-4"
+                    >
+                      <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-start">
+                        <div>
+                          <p className="font-bold text-[#26332d]">
+                            {item.productName}
+                          </p>
+
+                          <p className="mt-1 text-xs text-gray-500">
+                            Venta: {item.saleNumber}
+                          </p>
+                        </div>
+
+                        <span
+                          className={`inline-flex w-fit rounded-full px-3 py-1 text-xs font-semibold ${
+                            complete
+                              ? 'bg-green-50 text-green-700'
+                              : 'bg-amber-50 text-amber-800'
+                          }`}
+                        >
+                          {complete
+                            ? 'Coste completo'
+                            : snapshot?.reason ||
+                              snapshot?.status ||
+                              'Sin fotografía de coste'}
+                        </span>
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                        <div className="rounded-lg bg-[#f8f7f3] p-3">
+                          <span className="block text-gray-400">
+                            ID del producto
+                          </span>
+
+                          <strong className="mt-1 block break-all text-[#26332d]">
+                            {formatDiagnosticValue(item.productId)}
+                          </strong>
+                        </div>
+
+                        <div className="rounded-lg bg-[#f8f7f3] p-3">
+                          <span className="block text-gray-400">
+                            Client product ID
+                          </span>
+
+                          <strong className="mt-1 block break-all text-[#26332d]">
+                            {formatDiagnosticValue(item.clientProductId)}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 rounded-lg bg-[#f8f7f3] p-3">
+                        <p className="text-xs font-semibold text-[#26332d]">
+                          Comprobación de receta actual
+                        </p>
+
+                        {item.recipeFound ? (
+                          <p className="mt-1 text-xs text-green-700">
+                            Se encontró una receta con la clave{' '}
+                            <strong>{item.recipeKey}</strong>, con{' '}
+                            {item.recipeCount} ingredientes.
+                          </p>
+                        ) : (
+                          <p className="mt-1 text-xs text-amber-800">
+                            No se encontró una receta actual con los identificadores comprobados:{' '}
+                            <strong>
+                              {item.checkedKeys.length > 0
+                                ? item.checkedKeys.join(', ')
+                                : 'No hay identificadores disponibles'}
+                            </strong>
+                            .
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                        <div className="rounded-lg border border-[#eeeae2] p-3">
+                          <span className="block text-xs text-gray-400">
+                            Coste unitario histórico
+                          </span>
+
+                          <strong className="mt-1 block text-sm text-[#26332d]">
+                            {formatDiagnosticMoney(
+                              snapshot?.unitCost
+                            )}
+                          </strong>
+                        </div>
+
+                        <div className="rounded-lg border border-[#eeeae2] p-3">
+                          <span className="block text-xs text-gray-400">
+                            Coste total histórico
+                          </span>
+
+                          <strong className="mt-1 block text-sm text-[#26332d]">
+                            {formatDiagnosticMoney(
+                              snapshot?.totalCost
+                            )}
+                          </strong>
+                        </div>
+
+                        <div className="rounded-lg border border-[#eeeae2] p-3">
+                          <span className="block text-xs text-gray-400">
+                            Estado histórico
+                          </span>
+
+                          <strong className="mt-1 block text-sm text-[#26332d]">
+                            {formatDiagnosticValue(
+                              snapshot?.status
+                            )}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {ingredients.length > 0 && (
+                        <div className="mt-4">
+                          <p className="mb-2 text-xs font-bold text-[#26332d]">
+                            Ingredientes guardados en la venta
+                          </p>
+
+                          <div className="space-y-2">
+                            {ingredients.map(
+                              (ingredient, ingredientIndex) => {
+                                const quantity =
+                                  ingredient.totalQuantity ??
+                                  ingredient.quantity ??
+                                  ingredient.quantityPerUnit
+
+                                const ingredientCost =
+                                  ingredient.totalCost
+
+                                const ingredientAvailable =
+                                  ingredient.costAvailable !== false &&
+                                  ingredientCost !== null &&
+                                  ingredientCost !== undefined &&
+                                  Number.isFinite(
+                                    Number(ingredientCost)
+                                  )
+
+                                return (
+                                  <div
+                                    key={`${ingredient.ingredientId || ingredient.name || 'ingredient'}-${ingredientIndex}`}
+                                    className="flex flex-col justify-between gap-1 rounded-lg bg-[#f8f7f3] px-3 py-2 sm:flex-row sm:items-center"
+                                  >
+                                    <div>
+                                      <p className="text-xs font-semibold text-[#26332d]">
+                                        {ingredient.name ||
+                                          'Ingrediente sin nombre'}
+                                      </p>
+
+                                      <p className="mt-1 text-[11px] text-gray-500">
+                                        ID: {formatDiagnosticValue(
+                                          ingredient.ingredientId
+                                        )}
+                                        {' · '}
+                                        Cantidad: {formatDiagnosticValue(
+                                          quantity
+                                        )}
+                                        {ingredient.unit
+                                          ? ` ${ingredient.unit}`
+                                          : ''}
+                                      </p>
+                                    </div>
+
+                                    <div className="text-left sm:text-right">
+                                      <p className="text-xs font-bold text-[#26332d]">
+                                        {ingredientAvailable
+                                          ? money(ingredientCost)
+                                          : 'Coste no disponible'}
+                                      </p>
+
+                                      <p className="text-[11px] text-gray-400">
+                                        {ingredient.status ||
+                                          (ingredientAvailable
+                                            ? 'Coste registrado'
+                                            : 'Pendiente de coste')}
+                                      </p>
+                                    </div>
+                                  </div>
+                                )
+                              }
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {!snapshot && (
+                        <p className="mt-3 text-xs text-amber-800">
+                          Esta línea de venta no tiene un costSnapshot guardado.
+                        </p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Gráficos de anillo */}
           <section className="mb-6 grid grid-cols-1 gap-5 lg:grid-cols-2">
             <div className="rounded-2xl border border-[#e8e4da] bg-white p-5 shadow-sm">
               <div className="mb-4">
@@ -1352,7 +1796,10 @@ function Profitability() {
             </strong>{' '}
             el beneficio bruto resta a los ingresos de las ventas confirmadas
             el coste histórico de ingredientes de las ventas que tienen todos
-            sus costes registrados. No incluye combustible, tasas de ferias,
+            sus costes registrados. Las ventas nuevas utilizan el coste
+            guardado por producto en el momento de la venta. Las ventas
+            antiguas utilizan el consumo histórico del almacén cuando está
+            disponible. No incluye combustible, tasas de ferias,
             mantenimiento, comisiones bancarias ni otros gastos generales.
             Las ventas canceladas quedan excluidas. Las ventas sin costes
             completos no se utilizan en los gráficos de distribución ni en
