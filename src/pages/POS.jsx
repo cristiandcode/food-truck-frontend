@@ -104,9 +104,32 @@ function getValidIngredientCost(ingredient) {
   return cost
 }
 
+// Obtener un coste manual válido del producto.
+function getValidManualUnitCost(product) {
+  const rawCost = product.manualUnitCost
+
+  if (
+    rawCost === null ||
+    rawCost === undefined ||
+    rawCost === ''
+  ) {
+    return null
+  }
+
+  const cost = Number(rawCost)
+
+  if (!Number.isFinite(cost) || cost < 0) {
+    return null
+  }
+
+  return roundMoney(cost)
+}
+
 // Calcular una fotografía individual del coste de un producto.
-// El coste se calcula por unidad y después se multiplica por
-// la cantidad realmente vendida.
+// Prioridad:
+// 1. Coste calculado desde receta.
+// 2. Coste manual si no existe receta.
+// 3. Coste desconocido si no existe ninguno.
 function calculateProductCostSnapshot(
   cartItem,
   recipes,
@@ -115,33 +138,17 @@ function calculateProductCostSnapshot(
   const productId = String(cartItem.id)
   const recipe = recipes?.[productId]
   const soldQuantity = Number(cartItem.quantity)
-
   const calculatedAt = new Date().toISOString()
-
-  if (!Array.isArray(recipe) || recipe.length === 0) {
-    return {
-      version: 1,
-      complete: false,
-      status: 'missing_recipe',
-      reason: 'missing_recipe',
-      unitCost: null,
-      quantity: soldQuantity,
-      totalCost: null,
-      ingredients: [],
-      calculatedAt,
-    }
-  }
 
   if (
     !Number.isFinite(soldQuantity) ||
-    soldQuantity <= 0 ||
-    !Array.isArray(ingredients)
+    soldQuantity <= 0
   ) {
     return {
       version: 1,
       complete: false,
       status: 'incomplete',
-      reason: 'invalid_data',
+      reason: 'invalid_quantity',
       unitCost: null,
       quantity: soldQuantity,
       totalCost: null,
@@ -150,81 +157,131 @@ function calculateProductCostSnapshot(
     }
   }
 
-  const calculation = calculateRecipeCost({
-    recipe,
-    ingredients,
-  })
+  // Si existe una receta, siempre prevalece el coste de Almacén.
+  if (Array.isArray(recipe) && recipe.length > 0) {
+    if (!Array.isArray(ingredients)) {
+      return {
+        version: 1,
+        complete: false,
+        status: 'incomplete',
+        reason: 'invalid_ingredients',
+        unitCost: null,
+        quantity: soldQuantity,
+        totalCost: null,
+        ingredients: [],
+        calculatedAt,
+      }
+    }
 
-  const details = Array.isArray(calculation?.details)
-    ? calculation.details
-    : []
+    const calculation = calculateRecipeCost({
+      recipe,
+      ingredients,
+    })
 
-  const complete =
-    calculation?.complete === true &&
-    Number.isFinite(Number(calculation.totalCost))
+    const details = Array.isArray(calculation?.details)
+      ? calculation.details
+      : []
 
-  const unitCost = complete
-    ? roundMoney(calculation.totalCost)
-    : null
+    const complete =
+      calculation?.complete === true &&
+      Number.isFinite(Number(calculation.totalCost))
 
-  const totalCost = complete
-    ? roundMoney(Number(calculation.totalCost) * soldQuantity)
-    : null
+    const unitCost = complete
+      ? roundMoney(calculation.totalCost)
+      : null
 
-  const ingredientSnapshots = details.map((detail) => {
-    const ingredientUnitCost =
-      detail.totalCost === null ||
-      detail.totalCost === undefined ||
-      !Number.isFinite(Number(detail.totalCost))
-        ? null
-        : roundMoney(detail.totalCost)
+    const totalCost = complete
+      ? roundMoney(unitCost * soldQuantity)
+      : null
 
-    const lineIngredientCost =
-      ingredientUnitCost !== null
-        ? roundMoney(ingredientUnitCost * soldQuantity)
-        : null
+    const ingredientSnapshots = details.map((detail) => {
+      // calculateRecipeCost devuelve el coste en detail.cost.
+      const ingredientUnitCost =
+        detail.cost === null ||
+        detail.cost === undefined ||
+        !Number.isFinite(Number(detail.cost))
+          ? null
+          : roundMoney(detail.cost)
+
+      const lineIngredientCost =
+        ingredientUnitCost !== null
+          ? roundMoney(ingredientUnitCost * soldQuantity)
+          : null
+
+      return {
+        ingredientId: String(detail.ingredientId || ''),
+        name: detail.name || 'Ingrediente sin nombre',
+        unit: detail.unit || 'unidad',
+
+        // Cantidad de ingrediente necesaria para una unidad.
+        quantityPerUnit: Number(detail.quantity) || 0,
+
+        // Cantidad total consumida en esta línea.
+        quantity:
+          (Number(detail.quantity) || 0) * soldQuantity,
+
+        // Coste por unidad base del ingrediente.
+        costPerBaseUnit:
+          detail.costPerBaseUnit === null ||
+          detail.costPerBaseUnit === undefined
+            ? null
+            : Number(detail.costPerBaseUnit),
+
+        // Coste del ingrediente para una unidad del producto.
+        unitCost: ingredientUnitCost,
+
+        // Coste del ingrediente para todas las unidades vendidas.
+        totalCost: lineIngredientCost,
+
+        costAvailable: detail.status === 'calculated',
+        status: detail.status || 'unknown',
+        costUpdatedAt: detail.costUpdatedAt || null,
+      }
+    })
 
     return {
-      ingredientId: String(detail.ingredientId || ''),
-      name: detail.name || 'Ingrediente sin nombre',
-      unit: detail.unit || 'unidad',
-
-      // Cantidad de ingrediente necesaria para una unidad del producto.
-      quantityPerUnit: Number(detail.quantity) || 0,
-
-      // Cantidad total consumida en esta línea de venta.
-      quantity:
-        (Number(detail.quantity) || 0) * soldQuantity,
-
-      costPerBaseUnit:
-        detail.costPerBaseUnit === null ||
-        detail.costPerBaseUnit === undefined
-          ? null
-          : Number(detail.costPerBaseUnit),
-
-      // Coste del ingrediente para una unidad del producto.
-      unitCost: ingredientUnitCost,
-
-      // Coste del ingrediente para todas las unidades vendidas.
-      totalCost: lineIngredientCost,
-
-      costAvailable: detail.status === 'calculated',
-
-      status: detail.status || 'unknown',
-
-      costUpdatedAt: detail.costUpdatedAt || null,
+      version: 1,
+      complete,
+      status: complete ? 'complete' : 'incomplete',
+      reason: complete ? null : 'incomplete_recipe',
+      source: 'recipe',
+      unitCost,
+      quantity: soldQuantity,
+      totalCost,
+      ingredients: ingredientSnapshots,
+      calculatedAt,
     }
-  })
+  }
 
+  // Si no existe receta, utilizar el coste manual del producto.
+  const manualUnitCost = getValidManualUnitCost(cartItem)
+
+  if (manualUnitCost !== null) {
+    return {
+      version: 1,
+      complete: true,
+      status: 'complete',
+      reason: null,
+      source: 'manual',
+      unitCost: manualUnitCost,
+      quantity: soldQuantity,
+      totalCost: roundMoney(manualUnitCost * soldQuantity),
+      ingredients: [],
+      calculatedAt,
+    }
+  }
+
+  // Sin receta ni coste manual: mantener el coste como desconocido.
   return {
     version: 1,
-    complete,
-    status: complete ? 'complete' : 'incomplete',
-    reason: complete ? null : 'incomplete_recipe',
-    unitCost,
+    complete: false,
+    status: 'incomplete',
+    reason: 'missing_cost',
+    source: null,
+    unitCost: null,
     quantity: soldQuantity,
-    totalCost,
-    ingredients: ingredientSnapshots,
+    totalCost: null,
+    ingredients: [],
     calculatedAt,
   }
 }
@@ -281,7 +338,6 @@ function calculateInventoryConsumption(cartItems) {
       }
 
       const consumedQuantity = recipeQuantity * soldQuantity
-
       const existing = consumptionMap.get(ingredientId)
 
       if (existing) {
@@ -304,8 +360,7 @@ function calculateInventoryConsumption(cartItems) {
     })
   })
 
-  // Calcular el coste después de agrupar todas las cantidades
-  // del mismo ingrediente para evitar redondeos intermedios.
+  // Calcular el coste después de agrupar las cantidades.
   return Array.from(consumptionMap.values()).map((item) => {
     const costAvailable = item.costPerBaseUnit !== null
 
@@ -444,7 +499,6 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
 
     try {
       const currentSales = getSavedSales()
-
       const deviceId = getDeviceId()
 
       const nextSaleNumber =
@@ -454,8 +508,7 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
           0
         ) + 1
 
-      // Recuperar una sola vez las recetas y los ingredientes
-      // para calcular los costes de todos los productos del pedido.
+      // Recuperar una sola vez recetas e ingredientes.
       const recipes = getInventoryStorage(
         RECIPES_STORAGE_KEY,
         {}
@@ -468,14 +521,33 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
 
       // Crear una fotografía individual del coste de cada producto.
       const saleItems = cart.map((item) => {
+        const product = products.find(
+          (savedProduct) =>
+            String(savedProduct.id) === String(item.id)
+        )
+
+        // Combinar el producto del catálogo con los datos del carrito.
+        // Así se conserva manualUnitCost aunque useCart no lo copie.
+        const productForCost = {
+          ...(product || {}),
+          ...item,
+          manualUnitCost:
+            product?.manualUnitCost ??
+            item.manualUnitCost ??
+            null,
+        }
+
         const costSnapshot = calculateProductCostSnapshot(
-          item,
+          productForCost,
           recipes,
           ingredients
         )
 
         return toSaleItem(
-          item,
+          {
+            ...item,
+            manualUnitCost: productForCost.manualUnitCost,
+          },
           isSeniorCustomer,
           costSnapshot
         )
@@ -555,7 +627,10 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
       setShowCheckout(false)
 
       console.log('Venta guardada correctamente:', sale)
-      console.log('Consumo y costes de ingredientes:', inventoryConsumption)
+      console.log(
+        'Consumo y costes de ingredientes:',
+        inventoryConsumption
+      )
       console.log(
         'Costes individuales de productos:',
         saleItems.map((item) => ({
