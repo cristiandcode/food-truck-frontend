@@ -1,4 +1,3 @@
-
 import { authenticatedFetch } from './authService'
 import { getRemoteInventory } from './inventoryService'
 
@@ -566,6 +565,49 @@ export async function getRemotePurchases() {
         new Date(b.date || b.localCreatedAt).getTime() -
         new Date(a.date || a.localCreatedAt).getTime()
     )
+  }
+}
+
+// Borrar todo el historial de compras.
+// Primero elimina en MongoDB y solo después limpia el almacenamiento local.
+// No modifica los datos del inventario ni los costes de los ingredientes.
+export async function deleteAllPurchases() {
+  if (!isBrowser()) {
+    throw new Error('Esta operación solo está disponible en el navegador.')
+  }
+
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error(
+      'Necesitás conexión a Internet para borrar el historial de compras.'
+    )
+  }
+
+  if (syncInProgress) {
+    throw new Error(
+      'Hay una sincronización de compras en curso. Esperá unos segundos e intentá nuevamente.'
+    )
+  }
+
+  const response = await authenticatedFetch(
+    `${API_URL}/api/purchases`,
+    {
+      method: 'DELETE',
+    }
+  )
+
+  const data = await readJsonResponse(
+    response,
+    'eliminar el historial de compras'
+  )
+
+  // La limpieza local ocurre únicamente después de confirmar
+  // que MongoDB aceptó y completó la operación.
+  localStorage.removeItem(PURCHASES_STORAGE_KEY)
+
+  return {
+    deletedCount: Number(data.deletedCount) || 0,
+    message:
+      data.message || 'Historial de compras eliminado correctamente.',
   }
 }
 

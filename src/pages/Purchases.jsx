@@ -1,8 +1,8 @@
-
 import { useEffect, useMemo, useState } from 'react'
 
 import {
   createRemotePurchase,
+  deleteAllPurchases,
   getRemotePurchases,
   syncPendingPurchases,
 } from '../services/purchaseService'
@@ -132,6 +132,7 @@ export default function Purchases({
   const [loading, setLoading] = useState(false)
   const [loadingHistory, setLoadingHistory] = useState(true)
   const [syncing, setSyncing] = useState(false)
+  const [deletingHistory, setDeletingHistory] = useState(false)
   const [isOnline, setIsOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   )
@@ -186,10 +187,11 @@ export default function Purchases({
   }
 
   async function handleSync() {
-    if (!isOnline || syncing) return
+    if (!isOnline || syncing || deletingHistory) return
 
     setSyncing(true)
     setError('')
+    setNotice('')
 
     try {
       const result = await syncPendingPurchases()
@@ -213,6 +215,51 @@ export default function Purchases({
       )
     } finally {
       setSyncing(false)
+    }
+  }
+
+  async function handleDeleteAllPurchases() {
+    if (
+      !isOnline ||
+      deletingHistory ||
+      loading ||
+      syncing ||
+      loadingHistory ||
+      purchases.length === 0
+    ) {
+      return
+    }
+
+    const purchaseCount = purchases.length
+
+    const confirmed = window.confirm(
+      `¿Estás seguro de que querés borrar TODO el historial de compras?\n\n` +
+      `Se eliminarán ${purchaseCount} compra(s) de MongoDB y de este dispositivo.\n\n` +
+      `Esta acción no se puede deshacer.\n\n` +
+      `Los ingredientes, recetas, existencias y costes actuales del Almacén NO se modificarán.`
+    )
+
+    if (!confirmed) return
+
+    setDeletingHistory(true)
+    setError('')
+    setNotice('')
+
+    try {
+      const result = await deleteAllPurchases()
+
+      setPurchases([])
+      setExpandedPurchase(null)
+
+      setNotice(
+        `Historial eliminado correctamente. Se borraron ${result.deletedCount} compra(s) de MongoDB y se limpió el historial local. Los costes y el inventario se conservaron.`
+      )
+    } catch (err) {
+      setError(
+        err.message || 'No se pudo eliminar el historial de compras.'
+      )
+    } finally {
+      setDeletingHistory(false)
     }
   }
 
@@ -435,7 +482,7 @@ export default function Purchases({
         <button
           type="button"
           onClick={handleSync}
-          disabled={!isOnline || syncing || pendingCount === 0}
+          disabled={!isOnline || syncing || deletingHistory || pendingCount === 0}
           className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {syncing ? 'Sincronizando...' : 'Sincronizar pendientes'}
@@ -802,7 +849,7 @@ export default function Purchases({
 
         <button
           type="submit"
-          disabled={loading || activeIngredients.length === 0}
+          disabled={loading || deletingHistory || activeIngredients.length === 0}
           className="w-full rounded-lg bg-blue-600 px-5 py-3 font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {loading
@@ -819,15 +866,46 @@ export default function Purchases({
             Historial de compras
           </h3>
 
-          <button
-            type="button"
-            onClick={loadPurchases}
-            disabled={loadingHistory}
-            className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
-          >
-            {loadingHistory ? 'Actualizando...' : 'Actualizar'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={loadPurchases}
+              disabled={loadingHistory || deletingHistory || syncing}
+              className="rounded-lg border border-gray-300 px-3 py-2 text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {loadingHistory ? 'Actualizando...' : 'Actualizar'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDeleteAllPurchases}
+              disabled={
+                !isOnline ||
+                purchases.length === 0 ||
+                deletingHistory ||
+                loadingHistory ||
+                loading ||
+                syncing
+              }
+              title={
+                !isOnline
+                  ? 'Necesitás conexión a Internet para borrar el historial'
+                  : 'Borrar todas las compras del historial'
+              }
+              className="rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {deletingHistory ? 'Borrando historial...' : 'Borrar todo el historial'}
+            </button>
+          </div>
         </div>
+
+        {!isOnline && purchases.length > 0 && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+            Para borrar el historial necesitás conexión a Internet.
+            Así podemos eliminar primero las compras de MongoDB y evitar
+            que vuelvan a aparecer al sincronizar.
+          </p>
+        )}
 
         {loadingHistory ? (
           <p className="text-sm text-gray-500">

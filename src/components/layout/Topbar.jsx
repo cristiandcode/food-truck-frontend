@@ -6,6 +6,7 @@ function Topbar({ activePage, onNavigate }) {
     { id: 'products', label: 'Productos', icon: '📦' },
     { id: 'inventory', label: 'Almacén', icon: '🏬' },
     { id: 'purchases', label: 'Compras y costes', icon: '💰' },
+    { id: 'profitability', label: 'Rentabilidad', icon: '📊' },
   ]
 
   return (

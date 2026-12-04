@@ -18,6 +18,10 @@ const UNIT_CONVERSIONS = {
   unidad: { baseUnit: "unidad", factor: 1 },
 };
 
+// ======================================================
+// REGISTRAR UNA COMPRA
+// ======================================================
+
 const createPurchase = async (req, res) => {
   const session = await mongoose.startSession();
 
@@ -209,7 +213,6 @@ const createPurchase = async (req, res) => {
     let result;
 
     await session.withTransaction(async () => {
-      // Idempotencia: comprobar dentro de la transacción.
       const existingPurchase = await Purchase.findOne({
         clientPurchaseId: clientPurchaseId.trim(),
       }).session(session);
@@ -223,8 +226,6 @@ const createPurchase = async (req, res) => {
         return;
       }
 
-      // Comprobar que el inventario compartido existe
-      // y está inicializado.
       const inventory = await Inventory.findOne({
         inventoryKey: INVENTORY_KEY,
         initialized: true,
@@ -238,7 +239,6 @@ const createPurchase = async (req, res) => {
         throw error;
       }
 
-      // Comprobar que todos los ingredientes existen.
       for (const item of calculatedItems) {
         const ingredient = inventory.ingredients.find(
           (entry) => entry.id === item.ingredientId
@@ -253,7 +253,6 @@ const createPurchase = async (req, res) => {
         }
       }
 
-      // Crear la compra dentro de la misma transacción.
       const [purchase] = await Purchase.create(
         [
           {
@@ -274,7 +273,6 @@ const createPurchase = async (req, res) => {
 
       let inventoryChanged = false;
 
-      // Actualizar los costes de los ingredientes.
       for (const item of calculatedItems) {
         const ingredient = inventory.ingredients.find(
           (entry) => entry.id === item.ingredientId
@@ -284,8 +282,6 @@ const createPurchase = async (req, res) => {
           ? new Date(ingredient.costUpdatedAt)
           : null;
 
-        // Una factura antigua nunca debe sustituir
-        // el coste de una compra más reciente.
         const isNewerOrEqual =
           !previousCostDate ||
           purchaseDate.getTime() >= previousCostDate.getTime();
@@ -308,11 +304,10 @@ const createPurchase = async (req, res) => {
         inventoryChanged = true;
       }
 
-      // Guardar una única revisión nueva si hubo cambios.
-    if (inventoryChanged) {
-      inventory.markModified("ingredients");
-      await inventory.save({ session });
-    }
+      if (inventoryChanged) {
+        inventory.markModified("ingredients");
+        await inventory.save({ session });
+      }
 
       result = {
         duplicate: false,
@@ -330,8 +325,6 @@ const createPurchase = async (req, res) => {
       purchase: result.purchase,
     });
   } catch (error) {
-    // Si dos peticiones intentan registrar la misma compra,
-    // recuperar el documento que ya se haya guardado.
     if (error.code === 11000) {
       try {
         const existingPurchase = await Purchase.findOne({
@@ -370,6 +363,10 @@ const createPurchase = async (req, res) => {
   }
 };
 
+// ======================================================
+// CONSULTAR HISTORIAL
+// ======================================================
+
 const getPurchases = async (req, res) => {
   try {
     const purchases = await Purchase.find()
@@ -389,7 +386,36 @@ const getPurchases = async (req, res) => {
   }
 };
 
+// ======================================================
+// ELIMINAR TODO EL HISTORIAL
+// ======================================================
+
+const deleteAllPurchases = async (req, res) => {
+  try {
+    const result = await Purchase.deleteMany({});
+
+    console.log(
+      `Historial de compras eliminado. Registros: ${result.deletedCount || 0}`
+    );
+
+    return res.status(200).json({
+      message: "Historial de compras eliminado correctamente.",
+      deletedCount: result.deletedCount || 0,
+    });
+  } catch (error) {
+    console.error(
+      "Error al eliminar el historial de compras:",
+      error
+    );
+
+    return res.status(500).json({
+      message: "No se pudo eliminar el historial de compras.",
+    });
+  }
+};
+
 module.exports = {
   createPurchase,
   getPurchases,
+  deleteAllPurchases,
 };

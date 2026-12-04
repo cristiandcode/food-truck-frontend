@@ -10,6 +10,7 @@ import Sales from './pages/Sales'
 import Products from './pages/Products'
 import Inventory from './pages/Inventory'
 import Purchases from './pages/Purchases'
+import Profitability from './pages/Profitability'
 
 import { products as initialProducts } from './data/products'
 import { syncPendingSales } from './services/syncService'
@@ -856,7 +857,12 @@ function App() {
       {activePage === 'purchases' && (
         <Purchases
           ingredients={inventoryIngredients}
+          
         />
+        
+      )}
+      {activePage === 'profitability' && (
+        <Profitability />
       )}
     </div>
   )
