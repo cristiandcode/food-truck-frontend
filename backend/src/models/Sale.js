@@ -56,6 +56,14 @@ const saleItemSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+
+    // Fotografía histórica del coste del producto al realizar la venta
+    // Incluye coste unitario, coste total y desglose de ingredientes.
+    // Se conserva aunque posteriormente cambien las recetas o los precios.
+    costSnapshot: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
   },
   {
     _id: false,

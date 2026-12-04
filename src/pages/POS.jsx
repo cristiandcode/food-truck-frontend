@@ -10,6 +10,7 @@ import SaleSuccessModal from '../components/pos/SaleSuccessModal'
 import useCategories from '../hooks/useCategories'
 import { useCart } from '../hooks/useCart'
 import { syncSale } from '../services/syncService'
+import { calculateRecipeCost } from '../services/costService'
 
 const STORAGE_KEY = 'lubinin_sales'
 const DEVICE_STORAGE_KEY = 'lubinin_device_id'
@@ -78,7 +79,7 @@ function getInventoryStorage(key, fallback) {
 
 // Redondear importes monetarios a dos decimales.
 function roundMoney(value) {
-  return Math.round((value + Number.EPSILON) * 100) / 100
+  return Math.round((Number(value) + Number.EPSILON) * 100) / 100
 }
 
 // Obtener el coste unitario solamente cuando existe un coste válido.
@@ -103,7 +104,133 @@ function getValidIngredientCost(ingredient) {
   return cost
 }
 
+// Calcular una fotografía individual del coste de un producto.
+// El coste se calcula por unidad y después se multiplica por
+// la cantidad realmente vendida.
+function calculateProductCostSnapshot(
+  cartItem,
+  recipes,
+  ingredients
+) {
+  const productId = String(cartItem.id)
+  const recipe = recipes?.[productId]
+  const soldQuantity = Number(cartItem.quantity)
+
+  const calculatedAt = new Date().toISOString()
+
+  if (!Array.isArray(recipe) || recipe.length === 0) {
+    return {
+      version: 1,
+      complete: false,
+      status: 'missing_recipe',
+      reason: 'missing_recipe',
+      unitCost: null,
+      quantity: soldQuantity,
+      totalCost: null,
+      ingredients: [],
+      calculatedAt,
+    }
+  }
+
+  if (
+    !Number.isFinite(soldQuantity) ||
+    soldQuantity <= 0 ||
+    !Array.isArray(ingredients)
+  ) {
+    return {
+      version: 1,
+      complete: false,
+      status: 'incomplete',
+      reason: 'invalid_data',
+      unitCost: null,
+      quantity: soldQuantity,
+      totalCost: null,
+      ingredients: [],
+      calculatedAt,
+    }
+  }
+
+  const calculation = calculateRecipeCost({
+    recipe,
+    ingredients,
+  })
+
+  const details = Array.isArray(calculation?.details)
+    ? calculation.details
+    : []
+
+  const complete =
+    calculation?.complete === true &&
+    Number.isFinite(Number(calculation.totalCost))
+
+  const unitCost = complete
+    ? roundMoney(calculation.totalCost)
+    : null
+
+  const totalCost = complete
+    ? roundMoney(Number(calculation.totalCost) * soldQuantity)
+    : null
+
+  const ingredientSnapshots = details.map((detail) => {
+    const ingredientUnitCost =
+      detail.totalCost === null ||
+      detail.totalCost === undefined ||
+      !Number.isFinite(Number(detail.totalCost))
+        ? null
+        : roundMoney(detail.totalCost)
+
+    const lineIngredientCost =
+      ingredientUnitCost !== null
+        ? roundMoney(ingredientUnitCost * soldQuantity)
+        : null
+
+    return {
+      ingredientId: String(detail.ingredientId || ''),
+      name: detail.name || 'Ingrediente sin nombre',
+      unit: detail.unit || 'unidad',
+
+      // Cantidad de ingrediente necesaria para una unidad del producto.
+      quantityPerUnit: Number(detail.quantity) || 0,
+
+      // Cantidad total consumida en esta línea de venta.
+      quantity:
+        (Number(detail.quantity) || 0) * soldQuantity,
+
+      costPerBaseUnit:
+        detail.costPerBaseUnit === null ||
+        detail.costPerBaseUnit === undefined
+          ? null
+          : Number(detail.costPerBaseUnit),
+
+      // Coste del ingrediente para una unidad del producto.
+      unitCost: ingredientUnitCost,
+
+      // Coste del ingrediente para todas las unidades vendidas.
+      totalCost: lineIngredientCost,
+
+      costAvailable: detail.status === 'calculated',
+
+      status: detail.status || 'unknown',
+
+      costUpdatedAt: detail.costUpdatedAt || null,
+    }
+  })
+
+  return {
+    version: 1,
+    complete,
+    status: complete ? 'complete' : 'incomplete',
+    reason: complete ? null : 'incomplete_recipe',
+    unitCost,
+    quantity: soldQuantity,
+    totalCost,
+    ingredients: ingredientSnapshots,
+    calculatedAt,
+  }
+}
+
 // Calcular una fotografía del consumo y del coste de ingredientes de la venta.
+// Esta función se mantiene para conservar el funcionamiento de Almacén.
 function calculateInventoryConsumption(cartItems) {
   const recipes = getInventoryStorage(RECIPES_STORAGE_KEY, {})
   const ingredients = getInventoryStorage(
@@ -201,8 +328,9 @@ function calculateInventoryConsumption(cartItems) {
   })
 }
 
-// Guardar en la venta solo los datos necesarios del producto.
-function toSaleItem(item, isSeniorCustomer) {
+// Guardar en la venta los datos necesarios del producto
+// y su fotografía histórica de costes.
+function toSaleItem(item, isSeniorCustomer, costSnapshot) {
   const priceCents = Math.round(Number(item.price) * 100)
   const lineSubtotalCents = priceCents * item.quantity
 
@@ -231,6 +359,9 @@ function toSaleItem(item, isSeniorCustomer) {
     lineSubtotal: lineSubtotalCents / 100,
     discountAmount: discountCents / 100,
     lineTotal: lineTotalCents / 100,
+
+    // Fotografía histórica del coste de este producto.
+    costSnapshot,
   }
 }
 
@@ -323,11 +454,34 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
           0
         ) + 1
 
-      const saleItems = cart.map((item) =>
-        toSaleItem(item, isSeniorCustomer)
+      // Recuperar una sola vez las recetas y los ingredientes
+      // para calcular los costes de todos los productos del pedido.
+      const recipes = getInventoryStorage(
+        RECIPES_STORAGE_KEY,
+        {}
       )
 
-      // Guardar consumo y coste según los datos locales actuales.
+      const ingredients = getInventoryStorage(
+        INGREDIENTS_STORAGE_KEY,
+        []
+      )
+
+      // Crear una fotografía individual del coste de cada producto.
+      const saleItems = cart.map((item) => {
+        const costSnapshot = calculateProductCostSnapshot(
+          item,
+          recipes,
+          ingredients
+        )
+
+        return toSaleItem(
+          item,
+          isSeniorCustomer,
+          costSnapshot
+        )
+      })
+
+      // Mantener el consumo agregado que utiliza Almacén.
       const inventoryConsumption =
         calculateInventoryConsumption(cart)
 
@@ -402,6 +556,13 @@ function POS({ products, onUpdateSafetyChange = NOOP }) {
 
       console.log('Venta guardada correctamente:', sale)
       console.log('Consumo y costes de ingredientes:', inventoryConsumption)
+      console.log(
+        'Costes individuales de productos:',
+        saleItems.map((item) => ({
+          product: item.name,
+          costSnapshot: item.costSnapshot,
+        }))
+      )
       console.log('Identificador del dispositivo:', deviceId)
       console.log('Total de ventas guardadas:', updatedSales.length)
 
