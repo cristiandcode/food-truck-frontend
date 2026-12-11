@@ -10,7 +10,7 @@ function Topbar({ activePage, onNavigate }) {
   ]
 
   return (
-    <header className="sticky top-0 z-40 flex min-h-20 flex-wrap items-center justify-between gap-3 border-b border-[#e8e4da] bg-white px-5 py-3 lg:px-10">
+    <header className="static z-40 flex min-h-20 flex-wrap items-center justify-between gap-3 border-b border-[#e8e4da] bg-white px-5 py-3 lg:sticky lg:top-0 lg:px-10">
 
       {/* Logo */}
       <div>
